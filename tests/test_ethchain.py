@@ -251,6 +251,7 @@ def test_reverted_and_zero_value_ignored():
     n.mine()
     th = n.pay_eth(rec.address, ETH)
     n.receipts[th]["status"] = "0x0"
+    n.eth[rec.address.lower()] -= ETH                      # a reverted payment moves nothing
     n.blocks[n.head].append({"hash": "0x" + "00" * 32, "from": SENDER.lower(), "to": rec.address.lower(), "value": "0x0"})
     assert eng.sync(app.gen) == []
 
@@ -452,3 +453,44 @@ def test_send_review_renders_eth_and_usdc():
         ui_send.SendReview(f, p).draw(cv, 0, 40)
         out = "\n".join("".join(r) for r in cv.ch)
         assert "nonce" in out and "at most" in out and TARGET in out
+
+
+def test_contract_sent_eth_reported_from_balance_change():
+    """Faucets / exchanges pay through contracts: no direct tx - the balance change is the payment."""
+    app, n, eng, rec = setup(autoforward=False)
+    n.mine()
+    n.eth[rec.address.lower()] = ETH // 4                 # arrives without any direct transaction
+    new = eng.sync(app.gen)
+    assert len(new) == 1 and new[0].amount == ETH // 4 and new[0].status == "pending"
+    assert new[0].txid.startswith("balance:")
+    assert eng.sync(app.gen) == []                        # not twice
+    n.mine(2)
+    n.finalize_all()
+    eng.sync(app.gen)
+    assert next(t for t in app.store.txs if t.txid == new[0].txid).status == "confirmed"
+    from methyl_wallet.chainmon import explorer_tx
+    assert explorer_tx("test", "ETH", new[0].txid).endswith("/address/" + rec.address)
+    n.mine()
+    th = n.pay_eth(rec.address, ETH)                       # a normal direct payment is not counted twice
+    new = eng.sync(app.gen)
+    assert [t.txid for t in new] == [th]
+
+
+def test_gas_tank_screen_renders_and_copies():
+    from methyl_wallet import app as A
+    from methyl_wallet.term import Canvas
+    app, n, eng, rec = setup(tank=True)
+    app.copy = lambda text: setattr(app, "copied", text) or True
+    app.cfg = {}
+    app.engines = {"ETH": eng}
+    A.Screen.app = app
+    t = E.ensure_tank(app)
+    app.cached_balance = lambda r: (ETH // 200, False)
+    g = A.GasTanks()
+    cv = Canvas(150, 44)
+    g.draw(cv, 0, 44)
+    out = "\n".join("".join(r) for r in cv.ch)
+    assert "SOL TANK" in out and "ETH TANK" in out and "50%" in out
+    g.key("right")
+    g.key("c")
+    assert app.copied == t.address

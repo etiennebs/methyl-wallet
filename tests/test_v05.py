@@ -140,15 +140,20 @@ def test_notifications_for_payment_and_forward(app):
     app.notifier = FakeNotifier()
     rec_tx = TxRec(asset="BTC", txid="t1", direction="in", address="tb1qx", amount=150_000, status="pending",
                    fiat_eur=97.5)
+    done_tx = TxRec(asset="ETH", txid="t2", direction="in", address="0xab", amount=10 ** 16, status="confirmed")
     app.notify_q.append(("in", rec_tx))
     p = PlanRec(id="p1", asset="SOL", chain="SOL", kind="forward", inputs=[], outputs=[
         {"address": SOL_T, "value": 10 ** 9, "change": False}], fee=5000, feerate=0, vsize=0, raw_hex="", txid="s",
         state="confirmed")
     app.store.add_contact("Phantom", "SOL", SOL_T)
     app.notify_q.append(("fwd", p))
+    app.notify_q.append(("in", done_tx))
     app.flush_notifications()
-    assert app.notifier.sent[0][0] == "+0.00150000 BTC received" and "€97.50" in app.notifier.sent[0][1]
+    t, x = app.notifier.sent[0]
+    assert t == "+0.00150000 BTC incoming" and x.startswith("not final yet") and "€97.50" in x   # pending: tell now
     assert app.notifier.sent[1] == ("Forwarded 1.000000 SOL", "to Phantom  ·  confirmed")
+    assert app.notifier.sent[2][0] == "+0.010000 ETH received"
+    assert len(app.win.banners) == 3                  # in-window banners as well
 
 
 def test_notifier_disabled_and_offline_safe():
@@ -291,13 +296,20 @@ def test_molecule_panel_switch(app):
     assert any(c for row in g for c in row)
 
 
-def test_rattle_off_by_default_and_synth(app):
-    assert app.cfg.get("rattle", False) is False
-    assert sound.rattle(app) is False
-    d = sound.synth()
-    assert d.shape[1] == 2 and d.dtype.name == "int16" and 15000 < abs(d).max() <= 32767
+def test_payment_sound_modes(app):
+    assert sound.mode(app) == "chime"                 # default: a soft chime
+    app.cfg["rattle"] = True
+    assert sound.mode(app) == "rattle"                # 0.5 setting carried over
+    app.cfg.pop("rattle")
+    for d in (sound.synth(), sound.chime()):
+        assert d.shape[1] == 2 and d.dtype.name == "int16" and 10000 < abs(d).max() <= 32767
     st = A.Settings()
     app.goto(st)
-    st.sel = [i[0] for i in st.items].index("Rattle sound")
+    st.sel = [i[0] for i in st.items].index("Payment sound")
     st.key("right")
-    assert app.cfg["rattle"] is True
+    assert app.cfg["sound"] == "rattle"
+    app.screen.key("right")
+    assert app.cfg["sound"] == "off" and sound.play(app) is False
+    app.screen.sel = [i[0] for i in app.screen.items].index("Notifications")
+    app.screen.key("enter")                           # Enter = test notification
+    assert app.win.banners and "notification" in app.screen.note.lower()

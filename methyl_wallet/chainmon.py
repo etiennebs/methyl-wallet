@@ -434,6 +434,8 @@ class Engine:
 
 
 def explorer_tx(network, chain, txid):
+    if txid.startswith("balance:"):                 # ETH from a contract: no tx id, link the address instead
+        return EXPLORERS[network][chain].replace("/tx/", "/address/").format(txid.split(":")[-1])
     return EXPLORERS[network][chain].format(txid)
 
 

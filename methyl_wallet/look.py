@@ -345,13 +345,18 @@ BLUE_PAIR = ((60, 110, 235), (240, 240, 234))
 
 
 # ------------------------------------------------------------------ chrome
+def accent(app):
+    """Red normally; blue once the secret capsule colour is on."""
+    return BLUE_PAIR[0] if getattr(getattr(app, "capsule", None), "theme", "classic") == "blue" else RED
+
+
 def header(app, cv):
     w = cv.w
     # capsule glyph + wordmark
     cap = getattr(getattr(app, "capsule", None), "theme", "classic")
     cv.put(0, 2, "▐████", BLUE_PAIR[0] if cap == "blue" else RED)
     cv.put(0, 7, "████▌", WHITE)
-    cv.put(0, 14, "METHYL", RED)
+    cv.put(0, 14, "METHYL", accent(app))
     cv.put(0, 21, "WALLET", WHITE)
     if w >= 90:
         cv.put(0, 29, "·  Methylphenidat", DIM)

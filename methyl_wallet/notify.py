@@ -84,6 +84,24 @@ class Notifier:
         nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON
         return bool(ctypes.windll.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
 
+    # ------------------------------------------------------------ windows fallback
+    @staticmethod
+    def _ps_toast(title, text):
+        """WinRT toast through PowerShell - used when the tray balloon is refused."""
+        from xml.sax.saxutils import escape
+        xml = (f"<toast><visual><binding template='ToastGeneric'><text>{escape(title)}</text>"
+               f"<text>{escape(text)}</text></binding></visual></toast>").replace("'", "''")
+        aumid = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
+        script = (
+            "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]"
+            " | Out-Null; [Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,"
+            "ContentType=WindowsRuntime] | Out-Null; $x = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+            f"$x.LoadXml('{xml}'); $t = New-Object Windows.UI.Notifications.ToastNotification $x; "
+            f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{aumid}').Show($t)")
+        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+                          script], creationflags=0x08000000, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+
     # ------------------------------------------------------------ public
     def show(self, title, text, window=None):
         if not self.enabled:
@@ -91,8 +109,10 @@ class Notifier:
         self.sent.append((title, text))
         ok = False
         try:
-            if os.name == "nt" and self.hwnd:
-                ok = self._win_show(title, text)
+            if os.name == "nt":
+                ok = bool(self.hwnd) and self._win_show(title, text)
+                if not ok:
+                    ok = self._ps_toast(title, text)
             elif shutil.which("notify-send"):
                 subprocess.Popen(["notify-send", "-a", "Methyl Wallet", title, text],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

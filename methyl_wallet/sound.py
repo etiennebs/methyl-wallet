@@ -1,4 +1,5 @@
-"""Pill-rattle sound for incoming payments (Settings > Rattle sound, off by default).
+"""Payment sounds (Settings > Payment sound): a soft two-note chime (default), the pill rattle,
+or off.
 
 Synthesised once at first use - no audio file ships with the app: two quick shakes of a
 capsule, each a cluster of tiny bead clicks (short bursts of bright noise with a plastic
@@ -9,7 +10,24 @@ import math
 import numpy as np
 
 RATE = 44100
-_cache = {"sound": None, "failed": False}
+_cache = {"failed": False}
+MODES = ("chime", "rattle", "off")
+
+
+def chime():
+    """Two soft bell-like notes (E6 then B6) with a short tail."""
+    n = int(RATE * 0.9)
+    t = np.arange(n) / RATE
+    out = np.zeros(n)
+    for f, start, amp in ((1318.5, 0.0, 0.55), (1975.5, 0.11, 0.45)):
+        k = int(start * RATE)
+        tt = t[: n - k]
+        env = np.exp(-tt * 6.0) * np.minimum(1, tt * 400)
+        tone = np.sin(2 * math.pi * f * tt) + 0.25 * np.sin(2 * math.pi * 2 * f * tt) * np.exp(-tt * 10)
+        out[k:] += amp * env * tone
+    out /= np.abs(out).max()
+    st = np.stack([out, out], axis=1) * 0.45 * 32767
+    return st.astype(np.int16)
 
 
 def synth(seed=20):
@@ -40,30 +58,38 @@ def synth(seed=20):
     return (out / peak * 0.6 * 32767).astype(np.int16)
 
 
-def _sound():
-    if _cache["sound"] is None and not _cache["failed"]:
+def _sound(kind="rattle"):
+    if _cache.get(kind) is None and not _cache["failed"]:
         try:
             import pygame
             if not pygame.mixer.get_init():
                 pygame.mixer.init(frequency=RATE, size=-16, channels=2)
             freq, _, ch = pygame.mixer.get_init()
-            data = synth()
+            data = synth() if kind == "rattle" else chime()
             if freq != RATE:                                # mixer opened at another rate: resample
                 idx = (np.arange(int(len(data) * freq / RATE)) * RATE / freq).astype(int)
                 data = data[np.minimum(idx, len(data) - 1)]
             if ch == 1:
                 data = data.mean(axis=1).astype(np.int16)
-            _cache["sound"] = pygame.mixer.Sound(buffer=np.ascontiguousarray(data).tobytes())
+            _cache[kind] = pygame.mixer.Sound(buffer=np.ascontiguousarray(data).tobytes())
         except Exception:
             _cache["failed"] = True                         # no audio device: stay silent
-    return _cache["sound"]
+    return _cache.get(kind)
 
 
-def rattle(app, force=False):
-    """Play the rattle if the setting is on (or force for the preview)."""
-    if not (force or app.cfg.get("rattle", False)):
+def mode(app):
+    m = app.cfg.get("sound")
+    if m in MODES:
+        return m
+    return "rattle" if app.cfg.get("rattle") else "chime"     # 0.5 had an on/off rattle switch
+
+
+def play(app, force=None):
+    """Play the payment sound chosen in Settings (or `force` = 'chime' / 'rattle' for a preview)."""
+    kind = force or mode(app)
+    if kind == "off":
         return False
-    s = _sound()
+    s = _sound(kind)
     if s is None:
         return False
     try:
@@ -71,3 +97,8 @@ def rattle(app, force=False):
         return True
     except Exception:
         return False
+
+
+def rattle(app, force=False):
+    """Back-compat: the pill rattle (0.5 API)."""
+    return play(app, "rattle") if force else (mode(app) == "rattle" and play(app))

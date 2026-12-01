@@ -209,6 +209,7 @@ class EthEngine:
         events = self._scan_usdc(recs) + self._scan_direct(recs)
         new_in = []
         failed = []
+        seen_in = {ev.address for ev, _ in events if ev.direction == "in"}
         with self.store.lock:
             if self.app.gen != gen:
                 return []
@@ -233,6 +234,17 @@ class EthEngine:
                 failed.append(rec.address)
                 self.app.bal_err[(rec.asset, rec.address)] = str(e)[:80]
                 continue
+            prev = self.balances.get((rec.asset, rec.address))
+            if prev is None and rec.status == "fresh" and not any(t.address == rec.address for t in self.store.txs):
+                prev = 0                                     # never used: anything there now is new
+            if rec.asset == "ETH" and prev is not None and bal > prev and rec.address not in seen_in \
+                    and rec.index != TANK_INDEX:
+                ev = self._balance_event(rec, bal - prev)    # ETH sent by a contract (faucet, exchange...)
+                with self.store.lock:
+                    if self.app.gen != gen:
+                        return []
+                    if self.store.upsert_tx(ev):
+                        new_in.append(ev)
             with self.store.lock:
                 if self.app.gen != gen:
                     return []
@@ -365,12 +377,27 @@ class EthEngine:
         self._set_cursor("blocks", last)
         return out
 
+    def _balance_event(self, rec, delta):
+        """Incoming ETH that no direct transaction explains: it came from a contract (faucets and
+        exchanges pay this way). Recorded from the balance change, so it is reported and notified."""
+        eur, usd, src = self._fiat("ETH", delta, None)
+        return TxRec(asset="ETH", txid=f"balance:{self.head}:{rec.address}", direction="in", address=rec.address,
+                     amount=delta, fee=None, fee_asset="ETH", counterparty=[], block=self.head, block_hash=None,
+                     time=time.time(), confirmations=1, status="pending", fiat_eur=eur, fiat_usd=usd,
+                     fiat_source=src, note="sent by a contract (faucet / exchange) - seen as a balance change, "
+                                         "so there is no transaction id to show")
+
     def _recheck_events(self):
         """Not-yet-final events: confirm once finalized, drop to 'orphaned' if the receipt vanished (R11)."""
         for t in self.store.txs:
             if t.fee_asset != "ETH" or t.asset not in ("ETH", "USDC-ETH") or t.status != "pending":
                 continue
             if t.block is not None and self.final is not None and t.block <= self.final:
+                if t.txid.startswith("balance:"):            # balance-change event: final with its block
+                    t.status = "confirmed"
+                    t.confirmations = self.confirmations(t.block)
+                    self.store.save()
+                    continue
                 rc = self.api.receipt(t.txid)
                 if rc and rc.get("blockHash") == t.block_hash:
                     t.status = "confirmed"

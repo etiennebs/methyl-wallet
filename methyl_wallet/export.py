@@ -15,7 +15,7 @@ import time
 from datetime import datetime, timezone
 
 from .derive import chain_of
-from .net import EXPLORERS
+from .chainmon import explorer_tx
 from .prices import IDS
 from .store import DECIMALS, from_units
 
@@ -120,7 +120,7 @@ def rows(store, network, http=None, history_path=None, progress=None):
             "address": t.address, "address_label": rec.label if rec else "",
             "counterparty": " ".join(cps), "counterparty_name": " ".join(n for n in names if n),
             "txid": t.txid, "block": t.block if t.block is not None else "", "status": t.status,
-            "explorer": EXPLORERS[network][chain_of(t.asset)].format(t.txid),
+            "explorer": explorer_tx(network, chain_of(t.asset), t.txid),
         })
     hist.save()
     return out

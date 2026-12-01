@@ -40,7 +40,7 @@ ASSET_INFO = {
     "SOL": ("Solana", (153, 69, 255)),
     "USDC-SOL": ("USDC on Solana", (39, 117, 202)),
 }
-REFRESH_SEC = 45
+REFRESH_SEC = 20                 # how often the chains are checked (notifications arrive within this)
 FRAME_SEC = 1 / 60
 STALE_SEC = 3 * REFRESH_SEC + 30
 
@@ -242,6 +242,8 @@ class Menu(Screen):
                     cv.put(y0 + i, c0 + 36, str(detail)[: w - 40], CYAN if sel else GREY)
         if any(len(it) > 3 and it[3] is not None for it in self.items):
             self.hint = "[↑↓] choose   [←→] change   [Enter] select   [Esc] back"
+        if getattr(self, "note", ""):
+            cv.put(r0 + len(self.items) + 6 + len(self.info), c0 + 3, self.note[: w - 6], CYAN)
 
     def key(self, k):
         if k == "up":
@@ -528,7 +530,8 @@ class LookPicker(Screen):
     """First start: choose the window look. ←/→ applies it live, Enter keeps it."""
     OPTIONS = [
         ("off", "OPAQUE", ["solid near-black", "best contrast", "classic look"]),
-        ("frost", "FROSTED ICE", ["milky blurred glass", "desktop is a soft glow", "text stays crisp"]),
+        ("frost", "FROSTED ICE", ["dark smoky glass", "desktop is a dim glow", "calm, translucent"]),
+        ("glass", "GLASSY ICE", ["milky blurred glass", "desktop is a soft glow", "brightest look"]),
     ]
 
     def __init__(self, then):
@@ -555,10 +558,11 @@ class LookPicker(Screen):
             on = i == self.sel
             cv.box(y, x, 9, cw, "", RED if on else DIM)
             cv.center(y + 1, name, WHITE if on else GREY, x, cw)
-            shade = {"off": (13, 11, 15), "frost": (58, 56, 66)}[key]
+            shade = {"off": (13, 11, 15), "frost": (34, 32, 40), "glass": (58, 56, 66)}[key]
             for r in (2, 3):                             # little swatch of the surface
                 cv.fill(y + r, x + 3, x + cw - 3, shade)
-            cv.center(y + 3, "▐████████▌" if key == "off" else "░░▒▒▓▓▒▒░░", (200, 200, 210), x, cw)
+            cv.center(y + 3, "▐████████▌" if key == "off" else "░░▒▒▓▓▒▒░░" if key == "glass" else "░░░▒▒▒░░░░",
+                      (200, 200, 210) if key != "frost" else (150, 148, 160), x, cw)
             for j, ln in enumerate(lines):
                 cv.center(y + 5 + j, ln, GREY if not on else WHITE, x, cw)
             if on:
@@ -634,7 +638,7 @@ class Dashboard(Screen):
             cv.put(y, x0 + 51, f"{fiat(e) if bal else '':>12}", GREY)
             if barw and tot_e:
                 n = int(round(barw * (e or 0) / tot_e))
-                cv.put(y, x0 + 65, "━" * n, look.RED)
+                cv.put(y, x0 + 65, "━" * n, look.accent(app))
                 cv.put(y, x0 + 65 + n, "━" * (barw - n), look.FAINT)
             y += 1
 
@@ -657,13 +661,20 @@ class Dashboard(Screen):
             cv.put(y + 1, x0, "Press R for a fresh, never-used address.", look.DIM)
         for t in txs[:max(0, room)]:
             inbound = t.direction == "in"
+            name, col = ASSET_INFO[t.asset]
             cv.put(y, x0, "↓" if inbound else "↑", GREEN if inbound else look.RED)
             cv.put(y, x0 + 2, time.strftime("%d %b %H:%M", time.localtime(t.time)) if t.time else "", look.DIM)
-            cv.put(y, x0 + 16, f"{('+' if inbound else '-')}{balances.fmt_amount(t.asset, t.amount)} {t.asset}",
-                   WHITE)
-            cv.put(y, x0 + 40, t.status, GREEN if t.status == "confirmed" else YELLOW)
-            if lw > 70:
-                cv.put(y, x0 + 52, short(t.txid, 8), look.DIM)
+            # coin badge: tinted chip in the coin's colour, so BTC / ETH / USDC rows tell apart at a glance
+            tag = {"USDC-ETH": "USDC·ETH", "USDC-SOL": "USDC·SOL"}.get(t.asset, t.asset)
+            cv.fill(y, x0 + 15, x0 + 25, look.mix((13, 11, 15), col, 0.28))
+            cv.put(y, x0 + 16, "●", col)
+            cv.put(y, x0 + 17, f" {tag}", look.mix(col, (255, 255, 255), 0.35))
+            amt = f"{('+' if inbound else '-')}{balances.fmt_amount(t.asset, t.amount)}"
+            cv.put(y, x0 + 26, f"{amt:>16}", GREEN if inbound else WHITE)
+            cv.put(y, x0 + 44, t.status if t.status != "pending" else "pending…",
+                   GREEN if t.status == "confirmed" else YELLOW)
+            if lw > 72:
+                cv.put(y, x0 + 56, name[: max(0, lw - 58)], look.DIM)
             y += 1
 
         # ---- capsule column
@@ -1060,10 +1071,12 @@ class Settings(Menu):
             ("Glass look", self.cycle_glass, self._glass_label(), lambda d: self.cycle_glass(d)),
             ("Dashboard panel", self.cycle_panel, "3D molecule (C14H19NO2)" if app.cfg.get("panel") == "molecule"
              else "3D capsule", lambda d: self.cycle_panel()),
-            ("Rattle sound", self.toggle_rattle, "ON - pills rattle when money arrives" if app.cfg.get("rattle")
-             else "OFF", lambda d: self.toggle_rattle()),
-            ("Notifications", self.toggle_notify, "ON - money in, forwards done" if app.cfg.get("notify", True)
-             else "OFF", lambda d: self.toggle_notify()),
+            ("Payment sound", lambda: sound.play(app, sound.mode(app) if sound.mode(app) != "off" else "chime"),
+             {"chime": "chime", "rattle": "pill rattle", "off": "off"}[sound.mode(app)] + "   (Enter = listen)",
+             lambda d: self.cycle_sound(d)),
+            ("Notifications", self.test_notify, ("ON - money in (also pending), forwards done"
+                                                 if app.cfg.get("notify", True) else "OFF") + "   (Enter = test)",
+             lambda d: self.toggle_notify()),
             ("Proxy (Tor)", self.set_proxy, s["proxy"] or "off"),
             ("Network", self.switch_net, "TESTNET" if app.network == "test" else "MAINNET  (real money)"),
             ("Address book", lambda: app.goto(AddressBook()), f"{len(app.store.contacts)} saved"),
@@ -1122,23 +1135,12 @@ class Settings(Menu):
             app.goto(Message("GAS TANK", ["Review and approve the wallet data first."], Settings, YELLOW))
             return
         from . import ethchain, solchain
-        ts = solchain.ensure_tank(app)
-        te = ethchain.ensure_tank(app)
-        app.goto(Message("GAS TANKS", [
-            "Receive addresses that get USDC hold no SOL / ETH for fees. The gas tanks pay instead,",
-            "so auto-forwarding USDC works without you funding every address.",
-            "",
-            "SOL tank - pays fee + token-account rent inside the USDC transaction itself:",
-            "  " + ts.address,
-            "  fund with ~0.02 SOL (hundreds of forwards); daily budget 0.02 SOL",
-            "",
-            "ETH tank - first sends the exact gas budget to the address, then the USDC moves:",
-            "  " + te.address,
-            "  fund with ~0.01 ETH; at most 0.002 ETH per top-up, 0.01 ETH per day (mainnet)",
-            "",
-            "Tanks are never forwarded and are skipped by 'send from all addresses'."], Settings, CYAN))
+        solchain.ensure_tank(app)
+        ethchain.ensure_tank(app)
+        app.refresh_now()
+        app.goto(GasTanks())
 
-    GLASS_NAMES = {"off": "opaque", "frost": "frosted ice"}
+    GLASS_NAMES = {"off": "opaque", "frost": "frosted ice (dark)", "glass": "glassy ice (bright)"}
 
     def _glass_label(self):
         app = self.app
@@ -1163,13 +1165,25 @@ class Settings(Menu):
         save_config(app.cfg)
         self._stay()
 
-    def toggle_rattle(self):
+    def cycle_sound(self, d=1):
         app = self.app
-        app.cfg["rattle"] = not app.cfg.get("rattle", False)
+        m = sound.MODES[(sound.MODES.index(sound.mode(app)) + d) % len(sound.MODES)]
+        app.cfg["sound"] = m
+        app.cfg.pop("rattle", None)
         save_config(app.cfg)
-        if app.cfg["rattle"]:
-            sound.rattle(app, force=True)                 # preview
+        if m != "off":
+            sound.play(app, m)                             # preview
         self._stay()
+
+    def test_notify(self):
+        app = self.app
+        title, text = "Methyl Wallet", "Test notification - this is how a payment will show up"
+        ok = app.notifier.show(title, text, getattr(app.win, "win", None)) if app.notifier else False
+        if app.win is not None:
+            app.win.banner(title, text)
+        sound.play(app)
+        self.note = "sent - did a Windows notification appear?" if ok else "Windows refused the notification - " \
+            "check Settings > System > Notifications"
 
     def toggle_notify(self):
         app = self.app
@@ -1177,8 +1191,6 @@ class Settings(Menu):
         save_config(app.cfg)
         if app.notifier:
             app.notifier.enabled = app.cfg["notify"]
-            if app.cfg["notify"]:
-                app.notifier.show("Methyl Wallet", "Notifications are on", getattr(app.win, "win", None))
         self._stay()
 
     def _stay(self):
@@ -1190,8 +1202,9 @@ class Settings(Menu):
 
     def cycle_glass(self, d=1):
         app = self.app
+        order = ["off", "frost", "glass"]
         cur = app.cfg.get("glass", "off")
-        lvl = "frost" if cur == "off" else "off"                  # opaque <-> frosted (clear ice is gone)
+        lvl = order[(order.index(cur) + d) % 3] if cur in order else "frost"
         app.cfg["glass"] = lvl
         save_config(app.cfg)
         if app.win is not None:
@@ -1399,6 +1412,127 @@ class AddressBook(Screen):
             app.goto(Settings())
 
 
+class GasTanks(Screen):
+    """The two gas tanks as fuel tanks: fill level = balance against the recommended amount."""
+    TANKS = [
+        # chain, recommended units, budget text, what it does
+        ("SOL", 20_000_000, "daily budget 0.02 SOL",
+         ["pays fee + token-account rent", "inside each USDC-SOL forward"]),
+        ("ETH", 10_000_000_000_000_000, "≤ 0.002 ETH per top-up, 0.01 ETH / day",
+         ["sends the exact gas budget to", "a USDC-ETH address, then it moves"]),
+    ]
+    IW, IH = 16, 8                                     # tank interior (columns, rows)
+
+    def __init__(self):
+        self.sel = 0
+        self.note = ""
+        self.hint = "[←→] choose tank   [C] copy address   [Q] QR on/off   [Esc] back"
+        self.show_qr = True
+
+    def _tank(self, chain):
+        from .derive import GAS_TANK_INDEX
+        return next((a for a in self.app.store.addresses if a.chain == chain and a.index == GAS_TANK_INDEX
+                     and a.asset == chain), None)
+
+    def _spent_today(self, chain):
+        t = self._tank(chain)
+        day = time.time() - 86400
+        if chain == "SOL":
+            return sum(p.fee + p.meta.get("rent", 0) for p in self.app.store.plans if p.chain == "SOL"
+                       and t and p.meta.get("payer") == t.address and p.created > day and p.state != "failed")
+        return sum(p.outputs[0]["value"] + p.fee for p in self.app.store.plans if p.kind == "topup"
+                   and p.chain == "ETH" and p.created > day and p.state != "failed")
+
+    def draw_tank(self, cv, y, x, chain, fill, on):
+        col = ASSET_INFO[chain][1]
+        edge = col if on else DIM
+        iw, ih = self.IW, self.IH
+        cap = (iw - 4) // 2
+        cv.put(y, x + 1 + cap, "╭──╮", edge)                            # filler cap
+        cv.put(y + 1, x, "╭" + "─" * cap + "┴──┴" + "─" * (iw - cap - 4) + "╮", edge)
+        levels = int(round(fill * ih * 2))                               # half-row precision
+        for r in range(ih):
+            yy = y + 2 + r
+            below = (ih - 1 - r) * 2                                     # half-rows below this row
+            cv.put(yy, x, "│", edge)
+            cv.put(yy, x + iw + 1, "│", edge)
+            if levels >= below + 2:
+                cv.put(yy, x + 1, "█" * iw, col)
+            elif levels == below + 1:                                    # fuel surface, gently moving
+                cv.put(yy, x + 1, "▄" * iw, col)
+            else:
+                cv.put(yy, x + 1, " " * iw)
+        cv.put(y + 2 + ih, x, "╰" + "─" * iw + "╯", edge)
+        cv.put(y + 3 + ih, x + 2, "▀▀", edge)                            # little feet
+        cv.put(y + 3 + ih, x + iw - 2, "▀▀", edge)
+        for i, tick in enumerate((1.0, 0.5, 0.0)):                       # gauge marks on the right
+            cv.put(y + 2 + int((1 - tick) * (ih - 1)), x + iw + 2, f"─ {int(tick * 100)}%", look.DIM)
+
+    def draw(self, cv, r0, h):
+        app = self.app
+        cv.box(r0, 1, h, cv.w - 2, "GAS TANKS", DIM, look.accent(app))
+        cv.put(r0 + 1, 4, "USDC receive addresses hold no SOL / ETH for fees - these tanks pay instead, so "
+                          "auto-forwarding USDC just works.", GREY)
+        tank_w = self.IW + 10
+        x0 = 6
+        y = r0 + 3
+        qr_room = cv.w - (x0 + 2 * (tank_w + 6)) > 34 and self.show_qr and getattr(cv, "pixel", False)
+        for i, (chain, rec_amt, budget, what) in enumerate(self.TANKS):
+            t = self._tank(chain)
+            on = i == self.sel
+            x = x0 + i * (tank_w + 6)
+            bal, stale = app.cached_balance(t) if t else (None, False)
+            fill = 0.0 if not bal else min(1.0, bal / rec_amt)
+            cv.put(y, x, f"{'▶ ' if on else '  '}{chain} TANK", WHITE if on else GREY)
+            cv.put(y, x + 12, f"{int(round(fill * 100))}%", ASSET_INFO[chain][1] if bal else YELLOW)
+            self.draw_tank(cv, y + 1, x + 2, chain, fill, on)
+            yy = y + self.IH + 6
+            btxt = "checking…" if bal is None else f"{balances.fmt_amount(chain, bal)} {chain}" + (" ?" if stale else "")
+            cv.put(yy, x, btxt, WHITE if bal else YELLOW)
+            cv.put(yy + 1, x, ("empty - fund it to forward USDC" if not bal else
+                               "low - top it up soon" if fill < 0.25 else "ready"),
+                   YELLOW if (not bal or fill < 0.25) else GREEN)
+            spent = self._spent_today(chain)
+            cv.put(yy + 2, x, f"used today {balances.fmt_amount(chain, spent)}", look.DIM)
+            for j, ln in enumerate(what):
+                cv.put(yy + 3 + j, x, ln, look.DIM)
+            cv.put(yy + 5, x, budget, look.DIM)
+        t = self._tank(self.TANKS[self.sel][0])
+        y2 = y + self.IH + 13
+        if t and y2 + 3 < r0 + h:
+            cv.put(y2, x0, f"{self.TANKS[self.sel][0]} tank address - send a little {self.TANKS[self.sel][0]} here:",
+                   GREY)
+            groups = [t.address[k:k + 4] for k in range(0, len(t.address), 4)]
+            xx = x0
+            for gi, g in enumerate(groups):
+                cv.put(y2 + 1, xx, g, WHITE if gi % 2 == 0 else YELLOW)
+                xx += 5
+        if qr_room and t:
+            q_rows = 11
+            q_cols = int(q_rows * app.win.cell_h / app.win.cell_w + 0.999)
+            qx = cv.w - q_cols - 5
+            cv.overlays.append(qr_overlay(t.address, y + 1, qx, q_rows, q_cols))
+            cv.center(y + 2 + q_rows, f"{self.TANKS[self.sel][0]} tank", look.DIM, qx, q_cols)
+        if self.note:
+            cv.put(r0 + h - 2, 4, self.note, CYAN)
+
+    def key(self, k):
+        app = self.app
+        k = k.lower() if isinstance(k, str) and len(k) == 1 else k
+        if k in ("left", "right", "tab"):
+            self.sel = 1 - self.sel
+            self.note = ""
+        elif k == "c":
+            t = self._tank(self.TANKS[self.sel][0])
+            if t:
+                self.note = (f"{self.TANKS[self.sel][0]} tank address copied" if app.copy(t.address)
+                             else "clipboard unavailable")
+        elif k == "q":
+            self.show_qr = not self.show_qr
+        elif k == "esc":
+            app.goto(Settings())
+
+
 class UpdateScreen(Screen):
     """Newest release: notes, then install in place (installed build) or open the download page."""
 
@@ -1532,8 +1666,8 @@ class Checklist(Screen):
 class App:
     def __init__(self):
         self.cfg = load_config()
-        if self.cfg.get("glass") == "clear":                  # 0.4 "clear ice" no longer exists
-            self.cfg["glass"] = "frost"
+        if self.cfg.get("glass") == "clear":                  # 0.4 "clear ice" -> glassy ice
+            self.cfg["glass"] = "glass"
         self.network = self.cfg.get("network", "test")
         if self.network == "main" and not (MAINNET_ENABLED or self.cfg.get("mainnet_unlocked")):
             self.network = "test"
@@ -1778,13 +1912,17 @@ class App:
             kind, x = self.notify_q.pop(0)
             if self.seed is None:
                 continue
+            accent = (120, 220, 150)
             if kind == "in":
                 rec = self.store.find_address(x.address, x.asset)
                 eur = fiat(x.fiat_eur) if x.fiat_eur is not None else ""
-                title = f"+{balances.fmt_amount(x.asset, x.amount)} {x.asset} received"
-                text = (f"≈ {eur}  ·  " if eur else "") + (rec.label if rec and rec.label else short(x.address, 8)) \
+                pending = x.status != "confirmed"
+                title = f"+{balances.fmt_amount(x.asset, x.amount)} {x.asset} " + ("incoming" if pending else "received")
+                text = ("not final yet  ·  " if pending else "") + (f"≈ {eur}  ·  " if eur else "") \
+                    + (rec.label if rec and rec.label else short(x.address, 8)) \
                     + ("  ·  testnet" if self.network == "test" else "")
-                sound.rattle(self)
+                accent = YELLOW if pending else accent
+                sound.play(self)
             else:
                 dest = x.outputs[0]["address"]
                 who = self.store.contact_name(dest) or short(dest, 8)
@@ -1792,6 +1930,8 @@ class App:
                 text = f"to {who}  ·  confirmed"
             if self.notifier:
                 self.notifier.show(title, text, getattr(self.win, "win", None))
+            if self.win is not None and self.cfg.get("notify", True):
+                self.win.banner(title, text, accent)
 
     def redraw(self):
         w, h = self.win.size() if self.win else (150, 44)
