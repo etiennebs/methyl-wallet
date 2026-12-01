@@ -1,0 +1,35 @@
+name: Bug report
+description: Something in Methyl Wallet doesn't work as expected
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste recovery words, passwords, private keys or your vault file.**
+        Security problems go through the private report in the Security tab, not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: chain
+    attributes:
+      label: Coin
+      options: [Bitcoin, Litecoin, Ethereum, USDC (Ethereum), Solana, USDC (Solana), Not coin-specific]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. Open Receive\n2. Pick Solana\n3. ..."
