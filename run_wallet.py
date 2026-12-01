@@ -6,7 +6,7 @@ def selftest(path):
     """Used by the build to check the frozen exe: imports, crypto, derivation, window backend."""
     lines = []
     try:
-        from methyl_wallet import app, chainmon, derive, gui, utxo, vault  # noqa: F401
+        from methyl_wallet import app, chainmon, derive, gui, solchain, ui_send, utxo, vault  # noqa: F401
         seed = derive.seed_from_mnemonic("abandon " * 11 + "about")
         lines.append("btc " + derive.derive(seed, "BTC", 0, False).address)
         lines.append("eth " + derive.derive(seed, "ETH", 0, False).address)

@@ -1,4 +1,4 @@
-"""Phase 2 screens: payment report, activity list, send flow (BTC / LTC)."""
+"""Payment report, activity list, send flow (BTC / LTC / SOL / USDC-SOL)."""
 import threading
 import time
 
@@ -7,7 +7,10 @@ from .app import (ASSET_INFO, Dashboard, Menu, Message, Prompt, Screen, fiat, fo
 from .chainmon import UTXO_CHAINS, explorer_tx
 from .store import from_units, to_units
 from .term import CYAN, DIM, GREEN, GREY, RED, WHITE, YELLOW
+from .net import NetError
 from .utxo import TxError
+
+SENDABLE = UTXO_CHAINS + ("SOL", "USDC-SOL")
 
 
 # ---------------------------------------------------------------- payment report
@@ -33,9 +36,10 @@ class PaymentReport(Screen):
                           f"(estimate, {t.fiat_source or 'no price available'})", GREY)
         chain = derive.chain_of(t.asset)
         engine = app.engines.get(chain)
-        conf = engine.confirmations(t.block) if engine and t.block else t.confirmations
+        conf = engine.confirmations(t.block) if engine and t.block and chain in UTXO_CHAINS else t.confirmations
         status = {"confirmed": f"confirmed ({conf} confirmation{'s' if conf != 1 else ''})",
-                  "pending": "in mempool - not confirmed yet", "orphaned": "ORPHANED - block was replaced",
+                  "pending": "in mempool - not confirmed yet" if chain in UTXO_CHAINS
+                             else "confirmed by the cluster, not finalized yet", "orphaned": "ORPHANED - block was replaced",
                   }.get(t.status, t.status)
         rows = [
             ("coin", f"{name}  ({'testnet' if app.network == 'test' else 'mainnet'})"),
@@ -153,28 +157,32 @@ class SendFlow:
         if self.asset:
             return self.ask_dest()
         items = [(f"{a:<6} {ASSET_INFO[a][0]}", lambda a=a: self.pick(a),
-                  f"spendable {balances.fmt_amount(a, self.spendable_total(a))}") for a in UTXO_CHAINS]
+                  f"spendable {balances.fmt_amount(a, self.spendable_total(a))}") for a in SENDABLE]
         self.app.goto(Menu("SEND - choose coin", items, lambda: self.app.goto(Dashboard()),
-                           info=["Phase 2: Bitcoin and Litecoin. Only confirmed coins are spent.",
-                                 "(SOL / ETH / USDC sending arrives in phases 3 and 4.)"]))
+                           info=["Bitcoin, Litecoin, Solana and USDC on Solana. Only confirmed funds are spent.",
+                                 "(ETH / USDC-ETH sending arrives in phase 4.)"]))
 
     def pick(self, asset):
         self.asset = asset
         self.ask_dest()
 
     def engine(self):
-        return self.app.engines[self.asset]
+        return self.app.engines[derive.chain_of(self.asset)]
 
     def addrs(self):
         return {self.source.address} if self.source else None
 
     def spendable_total(self, asset):
-        e = self.app.engines.get(asset)
-        return sum(u["value"] for u in e.spendable(None)) if e else 0
+        e = self.app.engines.get(derive.chain_of(asset))
+        if e is None:
+            return 0
+        if derive.chain_of(asset) == "SOL":
+            return e.available(asset)
+        return sum(u["value"] for u in e.spendable(None))
 
     def ask_dest(self):
         app = self.app
-        if self.asset not in UTXO_CHAINS:
+        if self.asset not in SENDABLE:
             app.goto(Message("SEND", [f"Sending {self.asset} arrives in a later phase."], Dashboard()))
             return
         base = forward_validator(app, self.asset)
@@ -188,6 +196,12 @@ class SendFlow:
                         validator=val, info=[frm + f" - spendable {balances.fmt_amount(self.asset, self.avail())} {self.asset}"]))
 
     def avail(self):
+        if derive.chain_of(self.asset) == "SOL":
+            if self.addrs() is None:                    # one source per Solana tx: the richest address
+                e = self.engine()
+                return max([v for (a, addr), v in e.balances.items() if a == self.asset
+                            and not e._busy(addr, a) and not (e.tank() and addr == e.tank().address)] or [0])
+            return self.engine().available(self.asset, self.addrs())
         return sum(u["value"] for u in self.engine().spendable(self.addrs()))
 
     def got_dest(self, dest):
@@ -213,6 +227,8 @@ class SendFlow:
     def got_amount(self, amount):
         self.amount = amount
         app = self.app
+        if derive.chain_of(self.asset) == "SOL":
+            return self.got_fee(None)                   # exact fee comes from getFeeForMessage
         fees = self.engine().api.fees()
         items = []
         for k, label in (("fast", "fast (~next block)"), ("normal", "normal (~30 min)"), ("slow", "slow (~1 hour)")):
@@ -223,8 +239,9 @@ class SendFlow:
         self.feerate = rate
         app = self.app
         try:
-            plan = self.engine().create_plan("send", self.dest, self.amount, rate, self.addrs(), state="draft")
-        except (TxError, PermissionError, ValueError) as e:
+            kw = {"asset": self.asset} if derive.chain_of(self.asset) == "SOL" else {}
+            plan = self.engine().create_plan("send", self.dest, self.amount, rate, self.addrs(), state="draft", **kw)
+        except (TxError, PermissionError, ValueError, NetError) as e:
             app.goto(Message("CANNOT SEND", [str(e)], Dashboard(), YELLOW))
             return
         app.goto(SendReview(self, plan))
@@ -249,15 +266,21 @@ class SendReview(Screen):
             ("send", f"{balances.fmt_amount(a, send)} {a}   ≈ {fiat(app.prices.value(a, send, 'eur'))}"
                      f" / {fiat(app.prices.value(a, send, 'usd'), '$')}"),
             ("to", p.outputs[0]["address"]),
-            ("fee", f"{balances.fmt_amount(a, p.fee)} {a}  ({p.feerate} /vB, {p.vsize} vB, "
-                    f"{100 * p.fee / max(send, 1):.2f}% of amount)"),
+            ("fee", self._fee_text(p, send)),
             ("from", f"{len(p.inputs)} coin(s) on " + ", ".join(sorted({short(i['address'], 8) for i in p.inputs}))),
         ]
         chg = [o for o in p.outputs if o["change"]]
         if chg:
             rows.append(("change", f"{balances.fmt_amount(a, chg[0]['value'])} {a} → your new change address "
                                    f"{short(chg[0]['address'], 10)}"))
-        rows.append(("total out", f"{balances.fmt_amount(a, send + p.fee)} {a}"))
+        if p.chain == "SOL":
+            payer = p.meta.get("payer")
+            if payer and payer != p.meta.get("from"):
+                rows.append(("fee payer", f"gas tank {short(payer, 8)} (fee + {balances.fmt_amount('SOL', p.meta.get('rent', 0))} SOL token-account rent)"))
+            rows.append(("valid until", f"block height {p.meta.get('last_valid')} (~1 min, then it can never execute)"))
+            rows.append(("total out", f"{balances.fmt_amount(a, send)} {a}" + (f" + {balances.fmt_amount('SOL', p.fee)} SOL fee" if a != "SOL" else f" (+ fee = {balances.fmt_amount(a, send + p.fee)})")))
+        else:
+            rows.append(("total out", f"{balances.fmt_amount(a, send + p.fee)} {a}"))
         for i, (k, v) in enumerate(rows):
             cv.put(r0 + 2 + i * 2, 4, f"{k:<12}", DIM)
             cv.put(r0 + 2 + i * 2, 17, v, RED if k == "network" and app.network == "main" else WHITE)
@@ -268,6 +291,14 @@ class SendReview(Screen):
         cv.put(y + 1, 6 + 6, dst[6:-6], GREY)
         cv.put(y + 1, 6 + len(dst) - 6, dst[-6:], YELLOW)
         cv.put(y + 3, 4, "> " + self.typed + "█", CYAN)
+
+    @staticmethod
+    def _fee_text(p, send):
+        if p.chain == "SOL":
+            return f"{balances.fmt_amount('SOL', p.fee)} SOL  (exact, from getFeeForMessage)"
+        a = p.asset
+        return (f"{balances.fmt_amount(a, p.fee)} {a}  ({p.feerate} /vB, {p.vsize} vB, "
+                f"{100 * p.fee / max(send, 1):.2f}% of amount)")
 
     def key(self, k):
         app = self.flow.app
@@ -303,7 +334,9 @@ class SendResult(Screen):
         ok = p.state == "broadcast"
         cv.put(r0 + 4, 4, "SENT - waiting for confirmation" if ok else
                ("outcome unknown - the wallet will check and re-send the SAME transaction automatically"
-                if p.state == "signed" else f"FAILED: {p.error}"), GREEN if ok else YELLOW)
+                if p.state == "signed" else
+                "REFUSED by the node - it frees itself when its blockhash expires (Activity to abandon)"
+                if p.state == "blocked" and p.chain == "SOL" else f"FAILED: {p.error}"), GREEN if ok else YELLOW)
         cv.put(r0 + 6, 4, "txid", DIM)
         cv.put(r0 + 6, 12, p.txid, WHITE)
         cv.put(r0 + 7, 4, "link", DIM)

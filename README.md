@@ -200,7 +200,7 @@ foreach ($t in "derive","vault","store","validate","restore","misc","utxo","engi
 
 - [x] Phase 1 - vault, receive, addresses, balances, restore scan, tamper seal
 - [x] Phase 2 - BTC/LTC monitor, payment reports, send, auto-forward
-- [ ] Phase 3 - Solana + USDC send and auto-forward
+- [~] Phase 3 - Solana + USDC send and auto-forward (built + offline-tested; devnet run and Codex review pending)
 - [ ] Phase 4 - Ethereum + USDC send and auto-forward (gas tank)
 - [ ] Mainnet - after restore, send and forward are proven on testnet
 

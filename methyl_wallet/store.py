@@ -101,6 +101,7 @@ class PlanRec:
     source: str = ""            # forward: the receive address being swept
     block: Optional[int] = None
     block_hash: Optional[str] = None
+    meta: dict = field(default_factory=dict)   # chain specifics: SOL last_valid_height, ETH nonce, ...
 
 
 LIVE_PLAN_STATES = ("signed", "broadcast", "blocked")  # in flight (blocked = stuck, needs the user)
@@ -322,14 +323,20 @@ class Store:
             return i
 
     # ---------------------------------------------------------- plans
+    @staticmethod
+    def _reservations(plan: "PlanRec") -> set:
+        """UTXO chains reserve outpoints; account chains (SOL) reserve (address, asset)."""
+        return {(i["txid"], i["vout"]) if "txid" in i else ("account", i["address"], plan.asset)
+                for i in plan.inputs}
+
     def reserved_outpoints(self, chain: str) -> set:
         with self.lock:
-            return {(i["txid"], i["vout"]) for p in self.plans
-                    if p.chain == chain and p.state in RESERVING_STATES for i in p.inputs}
+            return {r for p in self.plans if p.chain == chain and p.state in RESERVING_STATES
+                    for r in self._reservations(p)}
 
     def add_plan(self, plan: "PlanRec"):
         with self.lock:
-            clash = self.reserved_outpoints(plan.chain) & {(i["txid"], i["vout"]) for i in plan.inputs}
+            clash = self.reserved_outpoints(plan.chain) & self._reservations(plan)
             if clash:
                 raise ValueError("inputs already reserved by another pending transaction")
             self.plans.append(plan)
