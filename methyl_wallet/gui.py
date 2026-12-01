@@ -23,12 +23,17 @@ FONT_CANDIDATES = ["cascadiamono", "cascadiacode", "consolas", "lucidaconsole", 
 
 
 class Window:
-    def __init__(self, title="Methyl Wallet", size=(1440, 900), font_px=18, headless=False):
+    def __init__(self, title="Methyl Wallet", size=None, font_px=None, headless=False):
         if headless:
             os.environ["SDL_VIDEODRIVER"] = "dummy"
+        os.environ.setdefault("SDL_VIDEO_CENTERED", "1")
         pygame.init()
         pygame.key.set_repeat(350, 35)
         self.headless = headless
+        if size is None:
+            size = self.default_size()
+        if font_px is None:
+            font_px = max(13, min(18, round(size[0] / 80)))
         flags = 0 if headless else pygame.RESIZABLE
         self.surface = pygame.display.set_mode(size, flags)
         pygame.display.set_caption(title)
@@ -39,6 +44,20 @@ class Window:
         self.protected = False
         self.pending = []
         self.closed = False
+
+    @staticmethod
+    def default_size():
+        """16:9, about 60 % of the screen width, never taller than 75 % of the screen."""
+        try:
+            dw, dh = pygame.display.get_desktop_sizes()[0]
+        except Exception:
+            dw, dh = 1920, 1080
+        w = min(1280, int(dw * 0.62))
+        h = round(w * 9 / 16)
+        if h > dh * 0.75:
+            h = int(dh * 0.75)
+            w = round(h * 16 / 9)
+        return max(960, w), max(540, h)
 
     # ------------------------------------------------------------ font / grid
     def _load_font(self):

@@ -101,6 +101,7 @@ class PlanRec:
     source: str = ""            # forward: the receive address being swept
     block: Optional[int] = None
     block_hash: Optional[str] = None
+    meta: dict = field(default_factory=dict)   # chain specifics: SOL last_valid_height, ETH nonce, ...
 
 
 LIVE_PLAN_STATES = ("signed", "broadcast", "blocked")  # in flight (blocked = stuck, needs the user)
