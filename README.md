@@ -4,16 +4,30 @@
 
 <h1 align="center">Methyl Wallet</h1>
 
+<p align="center"><b>A private, self-custody multi-chain wallet with a red&nbsp;and&nbsp;white soul.</b></p>
+
 <p align="center">
-  A private, self-custody multi-chain wallet with a red&nbsp;and&nbsp;white soul.<br>
-  Bitcoin · Litecoin · Ethereum · Solana · USDC
+  <a href="https://github.com/etiennebs/methyl-wallet/releases/latest"><img src="https://img.shields.io/github/v/release/etiennebs/methyl-wallet?include_prereleases&color=e62637&label=release" alt="Release"></a>
+  <a href="https://github.com/etiennebs/methyl-wallet/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/etiennebs/methyl-wallet/tests.yml?branch=main&label=tests" alt="Tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f0f0eb" alt="MIT"></a>
+  <img src="https://img.shields.io/badge/python-3.13-3776ab?logo=python&logoColor=white" alt="Python 3.13">
+  <img src="https://img.shields.io/badge/platform-Windows-0078d4?logo=windows&logoColor=white" alt="Windows">
+</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/Bitcoin-f7931a?logo=bitcoin&logoColor=white" alt="BTC">
+  <img src="https://img.shields.io/badge/Litecoin-345d9d?logo=litecoin&logoColor=white" alt="LTC">
+  <img src="https://img.shields.io/badge/Ethereum-627eea?logo=ethereum&logoColor=white" alt="ETH">
+  <img src="https://img.shields.io/badge/Solana-9945ff?logo=solana&logoColor=white" alt="SOL">
+  <img src="https://img.shields.io/badge/USDC-2775ca" alt="USDC">
+  <img src="https://img.shields.io/badge/status-testnet%20only-yellow" alt="testnet only">
 </p>
 
 <p align="center">
-  <img alt="license" src="https://img.shields.io/badge/license-MIT-e22434">
-  <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-f2f0ea">
-  <img alt="python" src="https://img.shields.io/badge/python-3.13-55525c">
-  <img alt="status" src="https://img.shields.io/badge/status-testnet%20only-f6cc46">
+  <a href="https://github.com/etiennebs/methyl-wallet/releases/latest"><b>Download</b></a> ·
+  <a href="#install">Install</a> ·
+  <a href="#try-it-on-testnet">Try it</a> ·
+  <a href="#security">Security</a> ·
+  <a href="DESIGN.md">Design</a>
 </p>
 
 <p align="center">
@@ -82,21 +96,25 @@ Phantom/Solflare (SOL).
 
 ## Install
 
-**Installer** - download `MethylWallet-Setup-<version>.exe` from
-[Releases](https://github.com/etiennebs/methyl-wallet/releases), run it, start
-*Methyl Wallet* from the Start menu. Compare the file with `SHA256SUMS.txt`:
+### Download
+
+| | File | |
+|---|---|---|
+| **Installer** | `MethylWallet-Setup-<version>.exe` | Start menu + desktop shortcut, uninstaller |
+| **Portable** | `MethylWallet-<version>-portable-win64.zip` | unzip and run `Methyl Wallet.exe` |
+
+Both are on the [latest release](https://github.com/etiennebs/methyl-wallet/releases/latest),
+together with `SHA256SUMS.txt`. Check your download:
 
 ```powershell
 Get-FileHash .\MethylWallet-Setup-0.2.0.exe -Algorithm SHA256
 ```
 
-**Portable** - unzip `MethylWallet-<version>-portable-win64.zip` and run
-`Methyl Wallet.exe`.
-
 Your wallet data lives in `%APPDATA%\Methyl Wallet` and is kept when you
 uninstall. Windows SmartScreen may warn because the build is not code-signed.
 
-**From source** (Python 3.13):
+<details>
+<summary><b>Run from source</b> (Python 3.13)</summary>
 
 ```powershell
 git clone https://github.com/etiennebs/methyl-wallet.git
@@ -105,6 +123,22 @@ py -3.13 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python run_wallet.py
 ```
+
+</details>
+
+<details>
+<summary><b>Build the installer yourself</b></summary>
+
+Needs Python 3.13 and [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer step.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+Runs the tests, builds the app with PyInstaller, self-tests the exe, then writes
+the portable zip, the installer and `SHA256SUMS.txt` to `release\`.
+
+</details>
 
 ## Try it on testnet
 
