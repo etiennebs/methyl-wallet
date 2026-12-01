@@ -30,6 +30,7 @@ class FakeChain:
         self.spent = {}          # (txid, vout) -> spending txid
         self.broadcasts = []
         self.mode = "ok"         # ok | timeout | reject | conflict
+        self.conflict_status = {"confirmed": False}
         self.store_path = None
         self.saw_plan_before_broadcast = None
 
@@ -67,10 +68,12 @@ class FakeApi:
     def fees(self):
         return {"fast": 3, "normal": 2, "slow": 1, "minimum": 1}
 
-    def address_txs(self, address, stop_txids=frozenset(), max_pages=20):
+    def address_txs(self, address, stop_txids=frozenset(), max_pages=20, after=None):
+        if after is not None:
+            return [], None
         out = [t for t in self.c.txs.values() if any(v.get("scriptpubkey_address") == address for v in t["vout"])
                or any(v.get("prevout", {}).get("scriptpubkey_address") == address for v in t["vin"])]
-        return sorted(out, key=lambda t: -(t["status"].get("block_height") or 10 ** 9))
+        return sorted(out, key=lambda t: -(t["status"].get("block_height") or 10 ** 9)), None
 
     def utxos(self, address):
         out = []
@@ -84,15 +87,10 @@ class FakeApi:
         t = self.c.txs.get(txid)
         return dict(t["status"]) if t else None
 
-    def _get(self, path):
-        parts = path.split("/")
-        txid, vout = parts[2], parts[4]
+    def outspend(self, txid, vout):
         sp = self.c.spent.get((txid, int(vout)))
-
-        class R:
-            def json(self_inner):
-                return {"spent": bool(sp), "txid": sp}
-        return R()
+        st = dict(self.c.txs[sp]["status"]) if sp in self.c.txs else dict(self.c.conflict_status)
+        return {"spent": bool(sp), "txid": sp, "status": st}
 
     def broadcast(self, raw_hex):
         self.c.broadcasts.append(raw_hex)
@@ -150,6 +148,7 @@ def setup(autoforward=True):
     eng = chainmon.Engine.__new__(chainmon.Engine)
     eng.app, eng.chain, eng.network = app, "BTC", NET
     eng.api, eng.utxos, eng.tip_height, eng.last_ok, eng.identity_ok, eng.error = FakeApi(chain), {}, None, 0, True, ""
+    eng.cursors = {}
     i = app.store.reserve_index("BTC")
     k = derive(SEED, "BTC", i, True)
     rec = AddressRec(asset="BTC", chain="BTC", index=i, address=k.address, path=k.path, created=0)
@@ -214,6 +213,9 @@ def test_conflict_fails_plan_and_releases_inputs():
     for i in p.inputs:                                  # someone else spent it (e.g. restored elsewhere)
         chain.spent[(i["txid"], i["vout"])] = "ff" * 32
     chain.mode = "ok"
+    eng.sync(app.gen)
+    assert p.state == "blocked" and app.store.reserved_outpoints("BTC"),         "an UNCONFIRMED conflict may still be replaced - keep the reservation (Codex P2 #3)"
+    chain.conflict_status = {"confirmed": True, "block_height": chain.height - 7, "block_hash": "x"}
     eng.sync(app.gen)
     assert p.state == "failed" and app.store.reserved_outpoints("BTC") == set()
 
@@ -297,6 +299,98 @@ def test_user_send_goes_out_once():
     p = eng.create_plan("send", TARGET, 50_000, 2.0, state="draft")
     eng.send(p)
     assert p.state == "broadcast" and len(chain.broadcasts) == 1
+
+
+def test_tampered_plan_state_is_never_broadcast():
+    """Codex P2 #1: a cancelled send edited back to 'signed' in wallet.json must not go out."""
+    app, chain, eng, rec = setup(autoforward=False)
+    chain.pay(rec.address, 200_000)
+    eng.sync(app.gen)
+    p = eng.create_plan("send", TARGET, 50_000, 2.0, state="draft")
+    app.store.update_plan(p, state="failed", error="cancelled")
+    path = app.store.path
+    app.store.close()
+    doc = json.load(open(path))
+    doc["plans"][0]["state"] = "signed"
+    open(path, "w").write(json.dumps(doc))
+    s2 = Store(path, NET)
+    assert not s2.attach_key(seal_key(SEED, NET)), "plan tampering must break the seal"
+    app.store = s2
+    eng.sync(app.gen)
+    assert chain.broadcasts == [], "unapproved data: nothing may be broadcast"
+    s2.close()
+
+
+def test_forward_policy_rechecked_before_commit():
+    """Codex P2 #2: switching auto-forward off while a forward is being planned stops it."""
+    app, chain, eng, rec = setup()
+    chain.pay(rec.address, 90_000)
+    eng.sync(app.gen)
+    real_fees = eng.api.fees
+
+    def fees_and_switch_off():
+        app.store.set_policy("autoforward", False)       # user flips the switch mid-planning
+        return real_fees()
+    eng.api.fees = fees_and_switch_off
+    assert eng.autoforward(app.gen) == [] and chain.broadcasts == []
+    assert app.store.reserved_outpoints("BTC") == set()
+
+
+def test_confirmed_plan_recovers_from_reorg():
+    """Codex P2 #4."""
+    app, chain, eng, rec = setup()
+    chain.pay(rec.address, 90_000)
+    eng.sync(app.gen)
+    p = eng.autoforward(app.gen)[0]
+    chain.mine()
+    eng.sync(app.gen)
+    assert p.state == "confirmed"
+    chain.hashes[p.block] = "cd" * 32                    # that block is replaced
+    chain.txs[p.txid]["status"] = {"confirmed": False}   # tx back in the mempool
+    eng.sync(app.gen)
+    assert p.state == "broadcast" and app.store.reserved_outpoints("BTC"), "reservation restored"
+
+
+def test_rejection_blocks_and_user_can_abandon():
+    """Codex P2 #6: a rejected send is not silently failed or stuck forever."""
+    app, chain, eng, rec = setup(autoforward=False)
+    chain.pay(rec.address, 200_000)
+    eng.sync(app.gen)
+    p = eng.create_plan("send", TARGET, 50_000, 2.0, state="draft")
+    chain.mode = "reject"
+    eng.send(p)
+    assert p.state == "blocked" and app.store.reserved_outpoints("BTC")
+    eng.abandon(p)
+    assert p.state == "failed" and app.store.reserved_outpoints("BTC") == set()
+
+
+def test_taproot_program_length():
+    """Codex P2 #7: a v1 address with a 20-byte program would be anyone-spendable."""
+    from embit import bech32
+    from methyl_wallet.validate import validate
+    from methyl_wallet.utxo import TxError, script_for
+    bad = bech32.bech32_encode(bech32.Encoding.BECH32M, "tb", [1] + bech32.convertbits(bytes(20), 8, 5))
+    assert not validate("BTC", bad, "test")[0]
+    try:
+        script_for("BTC", "test", bad)
+        raise AssertionError
+    except TxError:
+        pass
+
+
+def test_recovery_scans_change_branch():
+    """Codex P2 #5: change outputs must be found when restoring from words."""
+    from methyl_wallet import recovery
+    change0 = derive(SEED, "BTC", 0, True, 1).address
+    orig = recovery.balances.balance
+    recovery.balances.balance = lambda http, net, asset, addr: (5000, 5000, True) if addr == change0 else (0, 0, False)
+    try:
+        found, nxt, errors = recovery.scan(SEED, NET, None, gap=3)
+    finally:
+        recovery.balances.balance = orig
+    ch = [r for r in found if r.branch == 1]
+    assert len(ch) == 1 and ch[0].address == change0 and ch[0].forward_to == ""
+    assert nxt["BTC/change"] == 1
 
 
 if __name__ == "__main__":

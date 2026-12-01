@@ -80,6 +80,8 @@ def _palette_rgb():
 
 
 PALETTE_RGB = _palette_rgb()
+# window UI: vertically centred shading glyphs (commas/dots at the baseline look ragged)
+GRID_CHARS = "··:-=+**#%@@" + "·oO@"
 
 LIGHT = np.array([-0.55, 0.65, -0.55])
 LIGHT /= np.linalg.norm(LIGHT)
@@ -260,7 +262,7 @@ class Screen:
         for r in range(self.H):
             cb = cbuf[r * self.W:(r + 1) * self.W].tolist()
             pb = pbuf[r * self.W:(r + 1) * self.W].tolist()
-            rows.append([None if c < 0 else (CHARS[c], PALETTE_RGB[p]) for c, p in zip(cb, pb)])
+            rows.append([None if c < 0 else (GRID_CHARS[c], PALETTE_RGB[p]) for c, p in zip(cb, pb)])
         return rows
 
     def frame(self, shells, beads=None, bead_mat=None):

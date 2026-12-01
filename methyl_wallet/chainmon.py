@@ -21,7 +21,7 @@ import time
 
 from . import derive as D
 from .net import EXPLORERS, NetError
-from .store import AddressRec, PlanRec, TxRec, from_units
+from .store import LIVE_PLAN_STATES, AddressRec, PlanRec, TxRec, from_units
 from .utxo import (BroadcastRejected, Esplora, TxError, build_and_sign, dust_threshold, new_plan_id,
                    script_for, select)
 from .validate import validate
@@ -48,6 +48,7 @@ class Engine:
         self.last_ok = 0.0
         self.identity_ok = None
         self.error = ""
+        self.cursors = {}                    # address -> txid to continue history paging from
 
     # ------------------------------------------------------------ helpers
     @property
@@ -88,7 +89,14 @@ class Engine:
                 return []
             known = {t.txid for t in self.store.txs if t.address == rec.address and t.status == "confirmed"
                      and self.confirmations(t.block) >= REORG_DEPTH}
-            txs = self.api.address_txs(rec.address, stop_txids=frozenset(known))
+            txs, cursor = self.api.address_txs(rec.address, stop_txids=frozenset(known))
+            if cursor is None and rec.address in self.cursors:        # finish an earlier partial history
+                more, cursor = self.api.address_txs(rec.address, after=self.cursors[rec.address])
+                txs = txs + more
+            if cursor:
+                self.cursors[rec.address] = cursor
+            else:
+                self.cursors.pop(rec.address, None)
             utxos = self.api.utxos(rec.address)
             with self.store.lock:
                 if self.app.gen != gen:
@@ -100,7 +108,7 @@ class Engine:
                         continue
                     is_new = self.store.upsert_tx(ev)
                     recent = ev.status == "pending" or (ev.time or 0) >= rec.created - 3600
-                    if is_new and recent and ev.direction == "in" and tx["txid"] not in own_plan_txids                             and rec.branch == 0:
+                    if is_new and recent and ev.direction == "in" and tx["txid"] not in own_plan_txids and rec.branch == 0:
                         new_in.append(ev)          # history found by a restore is recorded, not popped up
                 self._update_status(rec)
         self._check_reorgs(gen)
@@ -194,53 +202,90 @@ class Engine:
 
     # ------------------------------------------------------------ plans
     def _reconcile_plans(self, gen):
-        for p in self.store.live_plans(self.chain):
+        """Bring every outgoing plan in line with the chain. Never broadcasts while the
+        wallet data is not approved (a tampered plan list must not send anything)."""
+        if not self.store.approved:
+            return
+        plans = [p for p in self.store.plans if p.chain == self.chain and
+                 (p.state in LIVE_PLAN_STATES or
+                  (p.state == "confirmed" and self.confirmations(p.block) < REORG_DEPTH))]
+        for p in plans:
             if self.app.gen != gen:
                 return
             try:
                 st = self.api.tx_status(p.txid)
             except Exception:
+                continue                                   # unknown outcome: never act on an error
+            if st and st["confirmed"]:
+                if p.state != "confirmed" or p.block_hash != st["block_hash"]:
+                    self.store.update_plan(p, state="confirmed", block=st["block_height"],
+                                           block_hash=st["block_hash"], error="")
                 continue
-            if st and st.get("confirmed"):
-                self.store.update_plan(p, state="confirmed", block=st["block_height"], block_hash=st["block_hash"])
-            elif st:
+            if p.state == "confirmed":                     # Codex P2 #4: its block was orphaned
+                self.store.update_plan(p, state="broadcast" if st else "signed", block=None, block_hash=None,
+                                       error="block was replaced (reorg) - waiting to be mined again")
+            if st:                                         # known, in the mempool
                 if p.state != "broadcast":
                     self.store.update_plan(p, state="broadcast")
-            else:
+                continue
+            try:
                 conflict = self._input_conflict(p)
-                if conflict:
-                    self.store.update_plan(p, state="failed", error=f"input spent by {conflict[:16]}…")
-                elif p.attempts < MAX_REBROADCASTS:
-                    self._broadcast(p)            # identical bytes, never a new signature
+            except Exception:
+                continue
+            if conflict:
+                ctx, cconf = conflict
+                if cconf >= REORG_DEPTH:                   # Codex P2 #3: only a deeply confirmed conflict is final
+                    self.store.update_plan(p, state="failed", error=f"input spent by {ctx[:16]}… ({cconf} conf)")
+                else:
+                    self.store.update_plan(p, state="blocked",
+                                           error=f"conflicting tx {ctx[:12]}… ({cconf} conf) - waiting, coins stay reserved")
+                continue
+            if p.state == "blocked" and time.time() - p.updated < 3600:
+                continue                                   # stuck plans: retry hourly, not in a tight loop
+            if p.attempts >= MAX_REBROADCASTS and p.state != "blocked":
+                self.store.update_plan(p, state="blocked",
+                                       error="not accepted after many tries - abandon it in [T] activity to free the coins")
+                continue
+            self._broadcast(p)                             # identical bytes, never a new signature
 
     def _input_conflict(self, p):
+        """(spending txid, its confirmations) if any input is spent by ANOTHER tx, else None."""
         for i in p.inputs:
-            try:
-                o = self.api._get(f"/tx/{i['txid']}/outspend/{i['vout']}").json()
-            except Exception:
-                return None
+            o = self.api.outspend(i["txid"], i["vout"])
             if o.get("spent") and o.get("txid") != p.txid:
-                return o.get("txid", "?")
+                st = o.get("status") or {}
+                conf = self.confirmations(st.get("block_height")) if st.get("confirmed") else 0
+                return o.get("txid", "?"), conf
         return None
 
     def _broadcast(self, p):
+        if not self.store.approved:
+            return
         try:
             txid = self.api.broadcast(p.raw_hex)
             if txid != p.txid:
-                self.store.update_plan(p, state="failed", error=f"node returned unexpected txid {txid[:16]}")
+                self.store.update_plan(p, state="blocked", error=f"node returned unexpected txid {txid[:16]}")
                 return
             self.store.update_plan(p, state="broadcast", attempts=p.attempts + 1, error="")
         except BroadcastRejected as e:
             msg = str(e)
-            if "already" in msg.lower() or "txn-already" in msg.lower():
+            if "already" in msg.lower():
                 self.store.update_plan(p, state="broadcast", attempts=p.attempts + 1)
-            elif self._input_conflict(p) or "missing" in msg.lower() or "conflict" in msg.lower():
-                self.store.update_plan(p, state="failed", attempts=p.attempts + 1, error=msg)
             else:
-                # rejected for a policy reason: keep the reservation, show the error, retry later
-                self.store.update_plan(p, attempts=p.attempts + 1, error=msg)
+                # rejected (policy, fee, conflict...): never final on a message alone - the reconcile
+                # step decides from the chain; coins stay reserved, retried hourly, user can abandon
+                self.store.update_plan(p, state="blocked", attempts=p.attempts + 1, error=msg[:160])
         except NetError as e:
             self.store.update_plan(p, attempts=p.attempts + 1, error=str(e)[:120])   # outcome unknown
+
+    def abandon(self, p):
+        """User frees the coins of a stuck send. Only allowed when the backend does not know the
+        tx at all (if it is in a mempool it may still confirm)."""
+        if p.state not in ("signed", "blocked"):
+            raise TxError("only a stuck send can be abandoned")
+        if self.api.tx_status(p.txid) is not None:
+            raise TxError("the network still knows this transaction - it may confirm; wait")
+        self.store.update_plan(p, state="failed", error="abandoned by the user")
 
     def spendable(self, addresses=None, min_conf=1):
         reserved = self.store.reserved_outpoints(self.chain)
@@ -257,12 +302,16 @@ class Engine:
                             "index": rec.index, "branch": rec.branch, "confirmations": conf})
         return out
 
-    def create_plan(self, kind, dest, amount, feerate, addresses=None, min_conf=1, source="", state="signed"):
+    def create_plan(self, kind, dest, amount, feerate, addresses=None, min_conf=1, source="", state="signed",
+                    guard=None):
         """Select, sign, persist. Returns PlanRec. Does NOT broadcast.
-        state='draft' for user sends awaiting confirmation (never auto-broadcast)."""
+        state='draft' for user sends awaiting confirmation (never auto-broadcast).
+        guard(): re-checked under the store lock right before the plan is committed."""
         app = self.app
         if app.seed is None:
             raise TxError("wallet is locked")
+        if not self.store.approved:
+            raise TxError("wallet data is not approved - review it in Settings first")
         ok, dest, msg = validate(self.chain, dest, self.network)
         if not ok:
             raise TxError(msg)
@@ -309,9 +358,12 @@ class Engine:
                                     for a, v in outputs],
                            fee=sel["fee"], feerate=round(sel["fee"] / vsize, 2), vsize=vsize, raw_hex=raw,
                            txid=txid, created=time.time(), updated=time.time(), source=source, state=state)
-            if change_rec:
-                self.store.add_address(change_rec)
-            self.store.add_plan(plan)                  # durable before broadcast
+            with self.store.lock:
+                if guard is not None and not guard():   # Codex P2 #2: policy may have changed meanwhile
+                    raise TxError("forwarding policy changed - nothing sent")
+                if change_rec:
+                    self.store.add_address(change_rec)
+                self.store.add_plan(plan)              # durable before broadcast
             return plan
 
     def send(self, plan):
@@ -335,7 +387,7 @@ class Engine:
             target = self.store.forward_target(rec)
             if not target or target == rec.address:
                 continue
-            if any(p.source == rec.address and p.state in ("signed", "broadcast") for p in self.store.plans):
+            if any(p.source == rec.address and p.state in LIVE_PLAN_STATES for p in self.store.plans):
                 continue
             day = time.time() - 86400
             fails = sum(1 for p in self.store.plans if p.source == rec.address and p.state == "failed"
@@ -356,12 +408,19 @@ class Engine:
                 continue
             if sel["send"] < max(3 * sel["fee"], dust_threshold(self.chain, dest_script)):
                 continue                       # R21: minimum net proceeds - leave it for a manual sweep
+            def still_allowed(rec=rec, target=target):
+                return (self.store.settings["autoforward"] and app.integrity_ok and self.store.approved
+                        and app.seed is not None and app.gen == gen and self.store.forward_target(rec) == target)
             try:
                 plan = self.create_plan("forward", target, None, fees["normal"], {rec.address},
-                                        s["min_conf"][self.chain], source=rec.address)
+                                        s["min_conf"][self.chain], source=rec.address, guard=still_allowed)
             except TxError as e:
                 self.error = f"forward {rec.address[:12]}…: {e}"
                 continue
+            with self.store.lock:
+                if not still_allowed():               # switched off between commit and broadcast
+                    self.store.update_plan(plan, state="failed", error="auto-forward was switched off")
+                    continue
             self._broadcast(plan)
             made.append(plan)
             self._update_status(rec)

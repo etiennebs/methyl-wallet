@@ -22,7 +22,11 @@ from .term import (BLUE, CYAN, DIM, GREEN, GREY, RED, WHITE, YELLOW, Canvas)
 from .validate import validate
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA = os.path.join(ROOT, "data")
+if getattr(sys, "frozen", False):
+    # installed build: Program Files is read-only -> keep wallet data per user in %APPDATA%
+    DATA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Methyl Wallet", "data")
+else:
+    DATA = os.path.join(ROOT, "data")                 # running from source
 CONFIG = os.path.join(DATA, "config.json")
 MAINNET_ENABLED = False          # unlocked after phase 2 exit criteria (DESIGN.md §9)
 
@@ -113,7 +117,7 @@ class Prompt(Screen):
         self.text = initial
         self.err = ""
         self.warned_for = None
-        self.hint = "[Enter] ok   [Esc] cancel   [Ctrl+V] paste"
+        self.hint = "[Enter] ok   [Esc] back   [Ctrl+V] paste"
 
     def draw(self, cv, r0, h):
         w = min(cv.w - 4, 100)
@@ -431,7 +435,11 @@ class RestoreScan(Screen):
                 if not s.find_address(rec.address, rec.asset):
                     s.addresses.append(rec)
             for c, i in nxt.items():
-                s.next_index[c] = max(s.next_index[c], i)
+                if c.endswith("/change"):
+                    ch = c.split("/")[0]
+                    s.next_change[ch] = max(s.next_change[ch], i)
+                else:
+                    s.next_index[c] = max(s.next_index[c], i)
             if not any("scan stopped" in e for e in errors):       # unknown runs / max index keep it pending
                 s.restore_pending = False
             s.save()
@@ -1047,6 +1055,9 @@ class App:
 
     def lock(self, silent=False):
         with self.store.lock:
+            for pl in self.store.plans:              # a send waiting for "SEND" is cancelled by locking
+                if pl.state == "draft":
+                    self.store.update_plan(pl, state="failed", error="cancelled: wallet was locked")
             self.seed = None
             self.gen += 1
             self.store.detach_key()
@@ -1216,8 +1227,13 @@ def main():
     try:
         app = App()
     except StoreLocked as e:
-        print(f"{e}. Close the other window first.")
-        input("Press Enter to close...")
+        msg = f"{e}. Close the other Methyl Wallet window first."
+        if getattr(sys, "frozen", False) and os.name == "nt":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, "Methyl Wallet", 0x30)
+        else:
+            print(msg)
+            input("Press Enter to close...")
         return
     app.run(intro="--no-intro" not in sys.argv)
 

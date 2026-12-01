@@ -17,19 +17,22 @@ TOKENS_ON = {"ETH": "USDC-ETH", "SOL": "USDC-SOL"}
 
 
 def scan(app_seed, network, http, progress=lambda msg: None, gap=GAP_LIMIT, max_index=5000):
-    """Returns (found_records, next_index_per_chain, errors)."""
+    """Returns (found_records, next_index, errors). next_index keys: 'BTC', ... for receive
+    addresses and 'BTC/change', 'LTC/change' for the change branch (Codex P2 #5)."""
     found, next_index, errors = [], {}, []
     testnet = network == "test"
-    for chain in CHAINS:
-        empty_run, i, top, unknown_run = 0, FIRST_RECEIVE_INDEX, FIRST_RECEIVE_INDEX - 1, 0
+    branches = [(c, 0) for c in CHAINS] + [("BTC", 1), ("LTC", 1)]
+    for chain, branch in branches:
+        start = FIRST_RECEIVE_INDEX if branch == 0 else 0
+        empty_run, i, top, unknown_run = 0, start, start - 1, 0
         while empty_run < gap and i < max_index:
             if unknown_run >= 5:
                 errors.append(f"{chain}: network unavailable - scan stopped at #{i}, run Settings > Rescan later")
                 break
-            k = derive(app_seed, chain, i, testnet)
-            progress(f"scanning {chain} #{i}  {k.address[:14]}…  (found {len(found)})")
+            k = derive(app_seed, chain, i, testnet, branch)
+            progress(f"scanning {chain}{' change' if branch else ''} #{i}  {k.address[:14]}…  (found {len(found)})")
             used = unknown = False
-            assets = [chain] + ([TOKENS_ON[chain]] if chain in TOKENS_ON else [])
+            assets = [chain] + ([TOKENS_ON[chain]] if chain in TOKENS_ON and branch == 0 else [])
             for asset in assets:
                 hist = None
                 for attempt in range(3):
@@ -44,8 +47,9 @@ def scan(app_seed, network, http, progress=lambda msg: None, gap=GAP_LIMIT, max_
                 if hist:
                     used = True
                     found.append(AddressRec(asset=asset, chain=chain, index=i, address=k.address, path=k.path,
-                                            created=time.time(), label="restored",
-                                            status="paid" if bal else "empty", received=rec or 0))
+                                            created=time.time(), label="change" if branch else "restored",
+                                            status="paid" if bal else "empty", received=rec or 0,
+                                            branch=branch, forward_to="" if branch else None))
             unknown_run = unknown_run + 1 if unknown else 0
             if used or unknown:
                 # an index we could not check counts as possibly used: never re-issued
@@ -56,5 +60,5 @@ def scan(app_seed, network, http, progress=lambda msg: None, gap=GAP_LIMIT, max_
         if empty_run < gap and i >= max_index:
             errors.append(f"{chain}: scan stopped at the #{max_index} safety limit - rescan with a higher limit")
             top = max(top, i - 1)
-        next_index[chain] = top + 1
+        next_index[chain if branch == 0 else f"{chain}/change"] = top + 1
     return found, next_index, errors

@@ -49,6 +49,8 @@ def script_for(chain, network, address) -> bytes:
         raise TxError(f"invalid {chain} {network} address: {address}")
     if ver == 0 and len(prog) not in (20, 32):
         raise TxError("invalid segwit v0 program")
+    if ver == 1 and len(prog) != 32:
+        raise TxError("invalid Taproot program length")
     if ver > 1:
         raise TxError(f"segwit v{ver} outputs are not supported")
     return bytes([0x00 if ver == 0 else 0x50 + ver, len(prog)]) + bytes(prog)
@@ -175,25 +177,53 @@ class Esplora:
         return self._get(f"/tx/{txid}").json()
 
     def tx_status(self, txid):
-        """dict with confirmed/block_height/block_hash, or None if the backend does not know the tx."""
+        """dict with confirmed/block_height/block_hash, or None if the backend does not know the tx.
+        Uses /tx/:txid (404 = unknown). /tx/:txid/status cannot be used: it answers
+        {"confirmed": false} for txids it has never seen. Any other error raises NetError."""
         try:
-            return self.http.s.get(self.base + f"/tx/{txid}/status", timeout=self.http.timeout).json()
-        except ValueError:
+            r = self.http.s.get(self.base + f"/tx/{txid}", timeout=self.http.timeout)
+        except Exception as e:
+            raise NetError(f"status lookup failed: {e}") from None
+        if r.status_code == 404:
             return None
+        if r.status_code != 200:
+            raise NetError(f"status lookup failed: HTTP {r.status_code}")
+        try:
+            st = r.json()["status"]
+            if not isinstance(st.get("confirmed"), bool):
+                raise ValueError
+            if st["confirmed"] and not (isinstance(st.get("block_height"), int) and st.get("block_hash")):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise NetError("malformed status response") from None
+        return st
 
-    def address_txs(self, address, stop_txids=frozenset(), max_pages=20):
-        """Newest first: mempool + confirmed, paginated (Codex R16) until a known confirmed txid."""
-        out = self._get(f"/address/{address}/txs").json()
-        page = [t for t in out if t["status"]["confirmed"]]
+    def outspend(self, txid, vout):
+        r = self.http.s.get(self.base + f"/tx/{txid}/outspend/{vout}", timeout=self.http.timeout)
+        if r.status_code != 200:
+            raise NetError(f"outspend lookup failed: HTTP {r.status_code}")
+        return r.json()
+
+    def address_txs(self, address, stop_txids=frozenset(), max_pages=20, after=None):
+        """Newest first, paginated until a known confirmed txid (Codex R16).
+        Returns (txs, cursor): cursor is None when the history is complete, else the
+        txid to continue from on the next sync (nothing is silently skipped)."""
+        if after is None:
+            out = self._get(f"/address/{address}/txs").json()
+            page = [t for t in out if t["status"]["confirmed"]]
+        else:
+            out = page = self._get(f"/address/{address}/txs/chain/{after}").json()
         pages = 1
-        while len(page) >= 25 and pages < max_pages and not any(t["txid"] in stop_txids for t in page):
+        while len(page) >= 25 and not any(t["txid"] in stop_txids for t in page):
+            if pages >= max_pages:
+                return out, page[-1]["txid"]
             nxt = self._get(f"/address/{address}/txs/chain/{page[-1]['txid']}").json()
             if not nxt:
                 break
             out.extend(nxt)
             page = nxt
             pages += 1
-        return out
+        return out, None
 
     def broadcast(self, raw_hex):
         """Returns txid. Raises BroadcastRejected on a definitive refusal,

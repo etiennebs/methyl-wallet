@@ -24,3 +24,7 @@ installer/Output/
 .idea/
 Thumbs.db
 .DS_Store
+
+# --- build artifacts ---
+release/
+!methyl-wallet.spec

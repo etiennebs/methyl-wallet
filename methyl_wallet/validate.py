@@ -44,6 +44,8 @@ def _utxo(chain, a, network):
         return False, a, f"not a valid {chain} address (must start with {hrp}1)"
     if ver == 0 and len(prog) not in (20, 32):
         return False, a, "invalid segwit v0 program length"
+    if ver == 1 and len(prog) != 32:
+        return False, a, "invalid Taproot address (v1 program must be 32 bytes) - funds would be anyone-spendable"
     if ver > 1:
         return False, a, f"segwit v{ver} is not spendable/standard yet - refusing"
     kind = {(0, 20): "P2WPKH", (0, 32): "P2WSH", (1, 32): "Taproot"}.get((ver, len(prog)), f"v{ver}")

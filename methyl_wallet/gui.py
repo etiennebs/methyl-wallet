@@ -219,7 +219,16 @@ class Window:
         pygame.quit()
 
     def _set_icon(self):
-        icon = pygame.Surface((32, 32), pygame.SRCALPHA)
+        import sys
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        path = os.path.join(base, "assets", "icon_32.png")
+        if os.path.isfile(path):
+            try:
+                pygame.display.set_icon(pygame.image.load(path))
+                return
+            except pygame.error:
+                pass
+        icon = pygame.Surface((32, 32), pygame.SRCALPHA)        # fallback: drawn capsule
         pygame.draw.rect(icon, (225, 30, 45), (2, 9, 15, 14), border_top_left_radius=7, border_bottom_left_radius=7)
         pygame.draw.rect(icon, (240, 240, 232), (16, 9, 14, 14), border_top_right_radius=7, border_bottom_right_radius=7)
         pygame.display.set_icon(icon)

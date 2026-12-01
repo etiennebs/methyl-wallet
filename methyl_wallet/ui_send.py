@@ -80,7 +80,8 @@ class PaymentReport(Screen):
 class ActivityList(Screen):
     def __init__(self):
         self.sel = 0
-        self.hint = "[↑↓] select  [Enter] full report  [Esc] back"
+        self.note = ""
+        self.hint = "[↑↓] select  [Enter] full report  [X] abandon a stuck send  [Esc] back"
 
     def rows(self):
         return sorted(self.app.store.txs, key=lambda t: t.time or 0, reverse=True)
@@ -88,6 +89,8 @@ class ActivityList(Screen):
     def draw(self, cv, r0, h):
         app = self.app
         cv.box(r0, 1, h, cv.w - 2, "ACTIVITY", DIM, RED)
+        if self.note:
+            cv.put(r0 + h - 2, 4, self.note[: cv.w - 8], CYAN)
         rows = self.rows()
         live = app.store.live_plans()
         y = r0 + 1
@@ -123,6 +126,17 @@ class ActivityList(Screen):
             self.sel = min(len(rows) - 1, self.sel + 1)
         elif k == "enter" and rows:
             self.app.goto(PaymentReport(rows[self.sel], back=ActivityList))
+        elif k in ("x", "X"):
+            stuck = [p for p in self.app.store.live_plans() if p.state in ("blocked", "signed")]
+            if not stuck:
+                self.note = "no stuck send"
+                return
+            p = stuck[0]
+            try:
+                self.app.engines[p.chain].abandon(p)
+                self.note = f"abandoned {p.txid[:12]}… - its coins are free again"
+            except Exception as e:
+                self.note = str(e)
         elif k == "esc":
             self.app.goto(Dashboard())
 

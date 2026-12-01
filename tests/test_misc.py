@@ -68,6 +68,50 @@ def test_asset_chain_mismatch_is_foreign():
     app.store.close()
 
 
+def test_lock_cancels_pending_draft():
+    """Codex P2 #8: locking while a send waits for 'SEND' must free its coins."""
+    import methyl_wallet.app as A
+    from methyl_wallet.store import PlanRec
+    tmp = tempfile.mkdtemp()
+    A.DATA, A.CONFIG = tmp, os.path.join(tmp, "config.json")
+    app = A.App()
+    app.unlocked(SEED_WORDS)
+    app.store.add_plan(PlanRec(id="x", asset="BTC", chain="BTC", kind="send",
+                               inputs=[{"txid": "aa" * 32, "vout": 0, "value": 1, "address": "a", "index": 1, "branch": 0}],
+                               outputs=[], fee=0, feerate=0, vsize=0, raw_hex="00", txid="bb" * 32, state="draft"))
+    assert app.store.reserved_outpoints("BTC")
+    app.lock(silent=True)
+    assert app.store.plans[0].state == "failed" and not app.store.reserved_outpoints("BTC")
+    app.store.close()
+
+
+def test_history_pagination_resumes():
+    """Codex P2 #10: a history longer than the page limit continues next sync instead of being skipped."""
+    from methyl_wallet.utxo import Esplora
+    txs = [{"txid": f"{i:064x}", "status": {"confirmed": True}} for i in range(100)]
+
+    class H:
+        timeout = 5
+
+        def get(self, url):
+            class R:
+                pass
+            r = R()
+            if url.endswith("/txs"):
+                r.json = lambda: txs[:25]
+            else:
+                after = url.rsplit("/", 1)[1]
+                i = next(n for n, t in enumerate(txs) if t["txid"] == after)
+                r.json = lambda: txs[i + 1:i + 26]
+            return r
+    api = Esplora.__new__(Esplora)
+    api.http, api.base = H(), "x"
+    first, cur = api.address_txs("addr", max_pages=2)
+    assert len(first) == 50 and cur == txs[49]["txid"]
+    rest, cur2 = api.address_txs("addr", after=cur, max_pages=10)
+    assert len(first) + len(rest) == 100 and cur2 is None
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

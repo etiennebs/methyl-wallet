@@ -103,8 +103,8 @@ class PlanRec:
     block_hash: Optional[str] = None
 
 
-LIVE_PLAN_STATES = ("signed", "broadcast")             # reconciled / (re)broadcast by the engine
-RESERVING_STATES = ("draft", "signed", "broadcast")     # inputs may not be used by anything else
+LIVE_PLAN_STATES = ("signed", "broadcast", "blocked")  # in flight (blocked = stuck, needs the user)
+RESERVING_STATES = ("draft", "signed", "broadcast", "blocked")   # inputs may not be used by anything else
 # "draft" = signed + saved, waiting for the user to type SEND. Never broadcast automatically.
 
 
@@ -245,6 +245,9 @@ class Store:
             "next_index": self.next_index,
             "next_change": self.next_change,
             "restore_pending": self.restore_pending,
+            # outgoing transactions: a tampered state (e.g. cancelled -> signed) breaks the seal (Codex P2 #1)
+            "plans": sorted([x.id, x.state, x.kind, x.txid, hashlib.sha256(x.raw_hex.encode()).hexdigest(),
+                             [[o["address"], o["value"]] for o in x.outputs]] for x in self.plans),
         }
         return json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
 
