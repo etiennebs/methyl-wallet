@@ -30,7 +30,7 @@ if getattr(sys, "frozen", False):
 else:
     DATA = os.path.join(ROOT, "data")                 # running from source
 CONFIG = os.path.join(DATA, "config.json")
-MAINNET_ENABLED = False          # unlocked after phase 2 exit criteria (DESIGN.md §9)
+MAINNET_ENABLED = False          # build-wide override; normally the testnet checklist unlocks mainnet
 
 ASSET_INFO = {
     "BTC": ("Bitcoin", (247, 147, 26)),
@@ -41,6 +41,7 @@ ASSET_INFO = {
     "USDC-SOL": ("USDC on Solana", (39, 117, 202)),
 }
 REFRESH_SEC = 45
+FRAME_SEC = 1 / 60
 STALE_SEC = 3 * REFRESH_SEC + 30
 
 
@@ -69,6 +70,38 @@ def qr_rows(text):
             line += "█" if top and bot else "▀" if top else "▄" if bot else " "
         rows.append(line)
     return rows
+
+
+def qr_overlay(text, row, col, rows, cols):
+    """QR as crisp pixels on a rounded light card, a tiny capsule in the middle (error level H
+    keeps it scannable)."""
+    q = segno.make(text, error="h")
+    m = [[bool(v) for v in r] for r in q.matrix_iter(scale=1, border=0)]
+    n = len(m)
+
+    def draw(surf, win):
+        import pygame
+        box = win.cell_rect(row, col, rows=rows, cols=cols)
+        side = min(box.w, box.h)
+        pad = max(6, side // 14)
+        mod = max(1, (side - 2 * pad) // n)
+        size = mod * n + 2 * pad
+        x0 = box.x + (box.w - size) // 2
+        y0 = box.y + (box.h - size) // 2
+        pygame.draw.rect(surf, (236, 234, 228), (x0, y0, size, size), border_radius=max(4, pad))
+        ink = (22, 20, 26)
+        for yy, r in enumerate(m):
+            for xx, v in enumerate(r):
+                if v:
+                    surf.fill(ink, (x0 + pad + xx * mod, y0 + pad + yy * mod, mod, mod))
+        cw, ch = mod * 7, mod * 3                         # capsule logo, centred
+        cx, cy = x0 + size // 2 - cw // 2, y0 + size // 2 - ch // 2
+        pygame.draw.rect(surf, (236, 234, 228), (cx - mod, cy - mod, cw + 2 * mod, ch + 2 * mod), border_radius=mod * 2)
+        pygame.draw.rect(surf, look.RED, (cx, cy, cw // 2 + 1, ch), border_top_left_radius=ch // 2,
+                         border_bottom_left_radius=ch // 2)
+        pygame.draw.rect(surf, (200, 198, 192), (cx + cw // 2, cy, cw - cw // 2, ch), border_top_right_radius=ch // 2,
+                         border_bottom_right_radius=ch // 2)
+    return draw
 
 
 def short(a, n=10):
@@ -180,16 +213,29 @@ class Menu(Screen):
         y0 = r0 + 3 + len(self.info)
         for i, it in enumerate(self.items):
             label, detail = it[0], (it[2] if len(it) > 2 else "")
+            cyc = len(it) > 3 and it[3] is not None
             sel = i == self.sel
             cv.put(y0 + i, c0 + 3, ("▶ " if sel else "  ") + label, RED if sel else WHITE)
             if detail:
-                cv.put(y0 + i, c0 + 36, str(detail)[: w - 40], CYAN if sel else GREY)
+                if cyc and sel:                             # ←/→ changes this value directly
+                    txt = str(detail)[: w - 46]
+                    cv.put(y0 + i, c0 + 36, "◀", RED)
+                    cv.put(y0 + i, c0 + 38, txt, CYAN)
+                    cv.put(y0 + i, c0 + 39 + len(txt), "▶", RED)
+                else:
+                    cv.put(y0 + i, c0 + 36, str(detail)[: w - 40], CYAN if sel else GREY)
+        if any(len(it) > 3 and it[3] is not None for it in self.items):
+            self.hint = "[↑↓] choose   [←→] change   [Enter] select   [Esc] back"
 
     def key(self, k):
         if k == "up":
             self.sel = (self.sel - 1) % len(self.items)
         elif k == "down":
             self.sel = (self.sel + 1) % len(self.items)
+        elif k in ("left", "right"):
+            it = self.items[self.sel]
+            if len(it) > 3 and it[3] is not None:
+                it[3](-1 if k == "left" else 1)
         elif k == "enter":
             self.items[self.sel][1]()
         elif k == "esc" and self.on_back:
@@ -444,6 +490,8 @@ class RestoreScan(Screen):
                     s.next_index[c] = max(s.next_index[c], i)
             if not any("scan stopped" in e for e in errors):       # unknown runs / max index keep it pending
                 s.restore_pending = False
+                if found and network == "test":                     # checklist: the seed restore works
+                    s.milestones["restore"] = time.time()
             s.save()
         if s.restore_pending:
             self.msg = (f"found {len(found)} so far, but the network failed - receiving stays blocked "
@@ -457,6 +505,60 @@ class RestoreScan(Screen):
     def key(self, k):
         if self.done and k == "enter":
             self.app.goto(Dashboard())
+
+
+# ---------------------------------------------------------------- first start
+class LookPicker(Screen):
+    """First start: choose the window look. ←/→ applies it live, Enter keeps it."""
+    OPTIONS = [
+        ("off", "OPAQUE", ["solid near-black", "best contrast", "classic look"]),
+        ("frost", "FROSTED ICE", ["milky blurred glass", "desktop is a soft glow", "text stays crisp"]),
+        ("clear", "CLEAR ICE", ["thin blurred glass", "desktop shows through", "most see-through"]),
+    ]
+
+    def __init__(self, then):
+        self.then = then
+        cur = self.app.cfg.get("glass", "frost")
+        self.sel = next((i for i, o in enumerate(self.OPTIONS) if o[0] == cur), 1)
+        self.hint = "[←→] try a look   [Enter] keep it"
+        self._apply()
+
+    def _apply(self):
+        if self.app.win is not None:
+            self.app.win.set_glass(self.OPTIONS[self.sel][0])
+
+    def draw(self, cv, r0, h):
+        cv.center(r0 + 2, "PICK YOUR LOOK", RED)
+        cv.center(r0 + 3, "you can change it any time in Settings  ·  Glass look", look.DIM)
+        n = len(self.OPTIONS)
+        cw = min(30, (cv.w - 8) // n)
+        gap = 3
+        x0 = (cv.w - (n * cw + (n - 1) * gap)) // 2
+        y = r0 + 6
+        for i, (key, name, lines) in enumerate(self.OPTIONS):
+            x = x0 + i * (cw + gap)
+            on = i == self.sel
+            cv.box(y, x, 9, cw, "", RED if on else DIM)
+            cv.center(y + 1, name, WHITE if on else GREY, x, cw)
+            shade = {"off": (13, 11, 15), "frost": (58, 56, 66), "clear": (28, 26, 32)}[key]
+            for r in (2, 3):                             # little swatch of the surface
+                cv.fill(y + r, x + 3, x + cw - 3, shade)
+            cv.center(y + 3, "▐████████▌" if key == "off" else "░░▒▒▓▓▒▒░░" if key == "frost" else "·  ·  ·  ·", (200, 200, 210), x, cw)
+            for j, ln in enumerate(lines):
+                cv.center(y + 5 + j, ln, GREY if not on else WHITE, x, cw)
+            if on:
+                cv.center(y + 9, "▲ selected", RED, x, cw)
+        if self.app.win is not None and self.sel and not self.app.win.headless and not self.app.win.glass_native:
+            cv.center(y + 12, "(no blur on this system - shown as plain transparency)", YELLOW)
+
+    def key(self, k):
+        if k in ("left", "right"):
+            self.sel = (self.sel + (1 if k == "right" else -1)) % len(self.OPTIONS)
+            self._apply()
+        elif k == "enter":
+            self.app.cfg["glass"] = self.OPTIONS[self.sel][0]
+            save_config(self.app.cfg)
+            self.then()
 
 
 # ---------------------------------------------------------------- dashboard
@@ -582,6 +684,11 @@ class Dashboard(Screen):
             app.lock()
         elif k in ("q", "esc"):
             app.quit()
+        if isinstance(k, str) and len(k) == 1 and (k.isdigit() or k == "."):
+            self.typed = (getattr(self, "typed", "") + k)[-8:]
+            if self.typed.replace(".", "").endswith("23331"):
+                self.typed = ""
+                app.goto(look.DoseScreen(app, lambda: app.goto(Dashboard())))
 
 
 class Activity(Screen):
@@ -729,50 +836,85 @@ class AddressDetail(Screen):
     def __init__(self, rec, back):
         self.rec, self.back = rec, back
         self.note = ""
-        self.hint = "[C] copy address  [F] forward target  [N] label  [S] send / sweep  [E] explorer link  [Esc] back"
+        self.show_qr = True
+        self.hint = "[C] copy  [Q] QR on/off  [F] forward target  [N] label  [S] send  [E] explorer  [Esc] back"
 
     def draw(self, cv, r0, h):
         a, app = self.rec, self.app
         foreign = a.address in app.foreign
         cv.box(r0, 1, h, cv.w - 2, f"{a.asset} ADDRESS #{a.index}", DIM, RED)
         name, col = ASSET_INFO[a.asset]
-        qx = cv.w - 4
-        if not foreign:
-            qr = qr_rows(a.address)
-            qx = cv.w - len(qr[0]) - 4
-            for i, row in enumerate(qr[: h - 2]):
-                cv.put(r0 + 1 + i, qx, row, WHITE)
+        # ---- QR card (right): real pixels in the window, small blocks in a terminal
+        qx = cv.w - 3
+        if not foreign and self.show_qr:
+            q_rows = max(8, min(13, h - 6))
+            if getattr(cv, "pixel", False) and app.win is not None:
+                q_cols = int(q_rows * app.win.cell_h / app.win.cell_w + 0.999)
+                qx = cv.w - q_cols - 5
+                cv.overlays.append(qr_overlay(a.address, r0 + 2, qx, q_rows, q_cols))
+                cv.center(r0 + 3 + q_rows, "scan to pay", look.DIM, qx, q_cols)
+            else:
+                qr = qr_rows(a.address)
+                qx = cv.w - len(qr[0]) - 4
+                for i, row in enumerate(qr[: h - 2]):
+                    cv.put(r0 + 1 + i, qx, row, WHITE)
+        tw = max(30, qx - 8)                                    # text column width
         y = r0 + 2
-        cv.put(y, 4, f"● {name}", col)
-        cv.put(y + 2, 4, "address", DIM)
-        cv.put(y + 3, 4, a.address, RED if foreign else YELLOW)
+        cv.put(y, 4, "●", col)
+        cv.put(y, 6, name.upper(), WHITE)
+        cv.put(y, 7 + len(name), f"·  {'testnet' if app.network == 'test' else 'MAINNET'}", look.DIM)
+        # ---- address: groups of 4, alternating brightness, wrapped
+        groups = [a.address[i:i + 4] for i in range(0, len(a.address), 4)]
+        per = max(1, (tw + 1) // 5)
+        y += 2
+        cv.put(y, 4, "ADDRESS", DIM)
+        y += 1
+        for li in range(0, len(groups), per):
+            x = 4
+            for gi, g in enumerate(groups[li:li + per]):
+                c = RED if foreign else (look.WHITE if (li + gi) % 2 == 0 else YELLOW)
+                cv.put(y, x, g, c)
+                x += 5
+            y += 1
         if foreign:
-            cv.put(y + 4, 4, "FOREIGN: this address is NOT derived from your seed. Never use it.", RED)
+            cv.put(y, 4, "FOREIGN: this address is NOT derived from your seed. Never use it.", RED)
+            y += 1
         elif a.asset == "USDC-SOL":
-            cv.put(y + 4, 4, "(senders' wallets route USDC to this owner's token account automatically)", DIM)
+            cv.put(y, 4, "senders' wallets deliver USDC to this owner's token account automatically", look.DIM)
+            y += 1
+        elif a.asset == "USDC-ETH":
+            cv.put(y, 4, "only USDC on Ethereum - other tokens sent here are not shown", look.DIM)
+            y += 1
         bal, stale = app.cached_balance(a)
+        y += 1
         rows = [
             ("status", a.status),
             ("balance", f"{balances.fmt_amount(a.asset, bal)}{' (stale)' if stale else ''} {a.asset}"
-                        f"   ≈ {fiat(app.prices.value(a.asset, bal, 'eur'))}"
-                        f" / {fiat(app.prices.value(a.asset, bal, 'usd'), '$')}"),
-            ("received", f"{balances.fmt_amount(a.asset, a.received)} {a.asset}" if a.chain in ("BTC", "LTC") else "-"),
+                        f"   ≈ {fiat(app.prices.value(a.asset, bal, 'eur'))}"),
+            ("received", f"{balances.fmt_amount(a.asset, a.received)} {a.asset}" if a.received else "-"),
             ("label", a.label or "-"),
             ("forward to", self._fwd_text()),
-            ("path", a.path),
             ("created", time.strftime("%Y-%m-%d %H:%M", time.localtime(a.created))),
-            ("network", "TESTNET" if app.network == "test" else "MAINNET"),
+            ("key path", a.path),
         ]
-        for i, (k, v) in enumerate(rows):
-            cv.put(y + 6 + i, 4, f"{k:<12}", DIM)
-            cv.put(y + 6 + i, 17, str(v)[: max(10, qx - 20)], WHITE)
+        for k, v in rows:
+            cv.put(y, 4, f"{k:<11}", DIM)
+            cv.put(y, 16, str(v)[: max(10, tw - 12)], WHITE)
+            y += 1
+        cv.put(y, 16, "where this key sits in your 24 words - only needed to restore it in another wallet"[: max(10, tw - 12)],
+               look.FAINT if hasattr(look, "FAINT") else DIM)
+        y += 2
         txs = [t for t in app.store.txs if t.address == a.address and t.asset == a.asset]
-        cv.put(y + 15, 4, "history", DIM)
+        cv.put(y, 4, "HISTORY", DIM)
+        cv.hline(y, 12, 4 + tw, look.FAINT)
+        y += 1
         if not txs:
-            cv.put(y + 16, 4, "never used" if a.status == "fresh" else "(full history arrives with the phase 2 monitor)", GREY)
-        for i, t in enumerate(txs[: max(0, h - 21)]):
-            cv.put(y + 16 + i, 4, f"{t.direction:<4}{balances.fmt_amount(t.asset, t.amount):>16} "
-                                  f"{short(t.txid, 10)} {t.status}", WHITE)
+            cv.put(y, 4, "never used - share this address to get paid" if a.status == "fresh" else "nothing yet", GREY)
+        for t in sorted(txs, key=lambda t: -(t.time or 0))[: max(0, r0 + h - 2 - y)]:
+            arrow, c = ("◀ in ", GREEN) if t.direction == "in" else ("▶ out", RED)
+            cv.put(y, 4, arrow, c)
+            cv.put(y, 10, f"{balances.fmt_amount(t.asset, t.amount):>16}  {short(t.txid, 8)}  {t.status}", WHITE)
+            y += 1
         if self.note:
             cv.put(r0 + h - 2, 4, self.note[: cv.w - 8], CYAN)
 
@@ -793,6 +935,8 @@ class AddressDetail(Screen):
             return
         if k == "c":
             self.note = "copied to clipboard" if app.copy(a.address) else "clipboard unavailable"
+        elif k == "q":
+            self.show_qr = not self.show_qr
         elif k == "e":
             base = EXPLORERS[app.network][a.chain]
             url = base.split("/tx/")[0] + "/address/" + a.address
@@ -827,17 +971,19 @@ class Settings(Menu):
         app = Screen.app
         s = app.store.settings
         items = [("Auto-forward", self.toggle_af,
-                  ("ON" if s["autoforward"] else "OFF") + ("" if app.integrity_ok else "  (disabled: review needed)"))]
+                  ("ON" if s["autoforward"] else "OFF") + ("" if app.integrity_ok else "  (disabled: review needed)"),
+                  lambda d: self.toggle_af())]
         for a in derive.ASSETS:
             items.append((f"Default forward {a}", lambda a=a: self.set_fwd(a),
                           s["default_forward"].get(a) or "not set"))
         items += [
-            ("Fee cap", self.set_feecap, f"{s['fee_cap_pct']} % of amount"),
-            ("Auto-lock", self.set_autolock, f"{s['auto_lock_min']} min idle"),
-            ("Glass look", self.cycle_glass, self._glass_label()),
+            ("Fee cap", self.set_feecap, f"{s['fee_cap_pct']:g} % of amount", lambda d: self.step_feecap(d)),
+            ("Auto-lock", self.set_autolock, f"{s['auto_lock_min']} min idle", lambda d: self.step_autolock(d)),
+            ("Glass look", self.cycle_glass, self._glass_label(), lambda d: self.cycle_glass(d)),
             ("Proxy (Tor)", self.set_proxy, s["proxy"] or "off"),
             ("Network", self.switch_net, "TESTNET" if app.network == "test" else "MAINNET  (real money)"),
             ("Gas tanks (SOL / ETH)", self.gas_tank, "pay network fees for USDC forwards"),
+            ("Testnet checklist", lambda: app.goto(Checklist()), self._check_label()),
             ("Rescan used addresses", lambda: app.goto(RestoreScan()), "find addresses this seed used before"),
             ("Review wallet data", lambda: app.goto(IntegrityReview(sorted(app.foreign_recs(), key=lambda r: r.index),
                                                                     app.store.seal is None)),
@@ -853,11 +999,12 @@ class Settings(Menu):
     def toggle_af(self):
         app = self.app
         if not app.integrity_ok:
+            self.sel = 0
             app.goto(Message("AUTO-FORWARD", ["Review and approve the wallet data first (Settings > Review wallet data)."],
                              Settings, YELLOW))
             return
         app.store.set_policy("autoforward", not app.store.settings["autoforward"])
-        self._back()
+        self._stay()
 
     def set_fwd(self, asset):
         app = self.app
@@ -874,6 +1021,13 @@ class Settings(Menu):
             self._back()
         app.goto(Prompt(f"DEFAULT FORWARD {asset}", f"Your personal {asset} address (empty/none = unset):", ok,
                         self._back, validator=val, initial=app.store.settings["default_forward"].get(asset) or ""))
+
+    def _check_label(self):
+        from . import checklist
+        if self.app.network != "test":
+            return "mainnet unlocked"
+        d, n = checklist.progress(self.app.store)
+        return f"{d}/{n} done" + ("  - mainnet unlocked" if d == n else "  - unlocks mainnet")
 
     def gas_tank(self):
         app = self.app
@@ -907,15 +1061,42 @@ class Settings(Menu):
             txt += "  (no blur on this system: translucent only)"
         return txt
 
-    def cycle_glass(self):
+    def _stay(self):
+        """Rebuild the menu (new values) but keep the cursor where it is."""
+        sel = self.sel
+        nxt = Settings()
+        nxt.sel = sel
+        self.app.goto(nxt)
+
+    def cycle_glass(self, d=1):
         app = self.app
         order = ["off", "frost", "clear"]
-        lvl = order[(order.index(app.cfg.get("glass", "off")) + 1) % 3] if app.cfg.get("glass") in order else "frost"
+        cur = app.cfg.get("glass", "off")
+        lvl = order[(order.index(cur) + d) % 3] if cur in order else "frost"
         app.cfg["glass"] = lvl
         save_config(app.cfg)
         if app.win is not None:
             app.win.set_glass(lvl)
-        self.app.goto(Settings())
+        self._stay()
+
+    FEE_STEPS = [1, 2, 3, 5, 7.5, 10, 15, 20, 25, 35, 50]
+    LOCK_STEPS = [1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 240]
+
+    @staticmethod
+    def _step(steps, cur, d):
+        if d > 0:
+            return next((v for v in steps if v > cur), steps[-1])
+        return next((v for v in reversed(steps) if v < cur), steps[0])
+
+    def step_feecap(self, d):
+        self.app.store.set_policy("fee_cap_pct", float(self._step(self.FEE_STEPS, self.app.store.settings["fee_cap_pct"], d)))
+        self._stay()
+
+    def step_autolock(self, d):
+        st = self.app.store
+        st.settings["auto_lock_min"] = self._step(self.LOCK_STEPS, st.settings["auto_lock_min"], d)
+        st.save()
+        self._stay()
 
     def set_feecap(self):
         def val(t):
@@ -961,15 +1142,11 @@ class Settings(Menu):
         if app.network == "main":
             app.switch_network("test")
             return
-        if not MAINNET_ENABLED:
-            app.goto(Message("MAINNET LOCKED", [
-                "Mainnet is switched off in this build on purpose.",
-                "It unlocks once these are proven on testnet:",
-                "  1. wipe data/test, restore from your paper words, same addresses + balances",
-                "  2. send every coin and receive it back",
-                "  3. auto-forward a test payment end to end",
-                "(Codex review agreed: no real money before recovery and spending work.)"], Settings, YELLOW))
+        from . import checklist
+        if not (MAINNET_ENABLED or app.cfg.get("mainnet_unlocked") or checklist.complete(app.store)):
+            app.goto(Checklist(locked=True))
             return
+        app.cfg["mainnet_unlocked"] = True                    # the testnet proof exists
         app.goto(Prompt("SWITCH TO MAINNET", "Type MAINNET to confirm:", lambda v: app.switch_network("main"),
                         self._back, validator=lambda t: (t == "MAINNET", t, "type MAINNET exactly"),
                         info=["Mainnet uses REAL money. It has its own vault and address list."]))
@@ -1013,12 +1190,57 @@ class Settings(Menu):
                         info=["Make sure nobody can see your screen."]))
 
 
+class Checklist(Screen):
+    """What still has to be proven on testnet before real money (unlocks mainnet when complete)."""
+
+    def __init__(self, locked=False):
+        self.locked = locked
+        self.sel = 0
+        self.hint = "[↑↓] select   [Esc] back"
+
+    def draw(self, cv, r0, h):
+        from . import checklist
+        app = self.app
+        it = checklist.items(app.store)
+        d, n = checklist.progress(app.store)
+        w = min(cv.w - 4, 104)
+        c0 = (cv.w - w) // 2
+        cv.box(r0, c0, min(h, len(it) + 10), w, "MAINNET LOCKED" if self.locked else "TESTNET CHECKLIST", DIM, RED)
+        cv.put(r0 + 2, c0 + 3, "Real money only after every step below worked with test coins (worthless, free):", WHITE)
+        bar = 40
+        k = int(bar * d / n)
+        cv.put(r0 + 3, c0 + 3, "━" * k, GREEN)
+        cv.put(r0 + 3, c0 + 3 + k, "━" * (bar - k), look.FAINT)
+        cv.put(r0 + 3, c0 + 5 + bar, f"{d} of {n}", GREEN if d == n else GREY)
+        for i, (key, label, done, hint) in enumerate(it):
+            y = r0 + 5 + i
+            sel = i == self.sel
+            cv.put(y, c0 + 3, "▶" if sel else " ", RED)
+            cv.put(y, c0 + 5, "✓" if done else "·", GREEN if done else DIM)
+            cv.put(y, c0 + 7, label, (WHITE if sel else GREY) if not done else GREEN)
+        key, label, done, hint = it[self.sel]
+        y = r0 + 6 + len(it)
+        cv.put(y, c0 + 3, ("done" if done else "how: ") + ("" if done else hint)[: w - 12], CYAN if not done else GREEN)
+        if d == n:
+            cv.put(y + 2, c0 + 3, "All proven. Settings > Network now offers MAINNET.", GREEN)
+
+    def key(self, k):
+        from . import checklist
+        n = len(checklist.items(self.app.store))
+        if k == "up":
+            self.sel = (self.sel - 1) % n
+        elif k == "down":
+            self.sel = (self.sel + 1) % n
+        elif k in ("esc", "enter"):
+            self.app.goto(Settings())
+
+
 # =============================================================== app
 class App:
     def __init__(self):
         self.cfg = load_config()
         self.network = self.cfg.get("network", "test")
-        if self.network == "main" and not MAINNET_ENABLED:
+        if self.network == "main" and not (MAINNET_ENABLED or self.cfg.get("mainnet_unlocked")):
             self.network = "test"
         self.seed = None
         self.running = True
@@ -1037,6 +1259,7 @@ class App:
         self.store = None
         self._open_network()                  # raises StoreLocked if another instance runs
         self.capsule = look.CapsuleView()
+        self.capsule.theme = self.cfg.get("capsule", "classic")
         self.win = None
         Screen.app = self
 
@@ -1229,6 +1452,7 @@ class App:
         if self.win:
             self.win.set_protected(sensitive)       # BEFORE the secret is drawn
         cv = Canvas(w, h)
+        cv.pixel = self.win is not None             # pixel overlays available (window, not terminal)
         full = getattr(self.screen, "fullscreen", False)
         if full:
             self.screen.draw(cv, 0, h)
@@ -1242,6 +1466,9 @@ class App:
         return cv
 
     def _start_screen(self):
+        if "glass" not in self.cfg:                           # first start: choose the look
+            self.goto(LookPicker(self._start_screen))
+            return
         self.goto(Unlock() if vault.exists(self.vault_path) else Welcome())
 
     def run(self, intro=True, window=None):
@@ -1261,9 +1488,12 @@ class App:
                     back = self.screen
                     self.goto(PaymentReport(ev, back=lambda b=back: b, fresh=True))
                     if ev.direction == "in":
+                        self.win.confetti.palette = look.BLUE_PAIR if self.capsule.theme == "blue" else None
                         self.win.burst()                    # capsule confetti
+                frame_t = time.perf_counter()
                 self.redraw()
-                k = self.win.read_key(0.04)
+                # 60 fps: wait for input only for what is left of this frame
+                k = self.win.read_key(max(0.001, FRAME_SEC - (time.perf_counter() - frame_t)))
                 if k == "quit":
                     break
                 if k is None:

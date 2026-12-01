@@ -27,21 +27,27 @@ BG = (13, 11, 15)
 GLASS_BG = (0, 0, 0)             # fully see-through in glass mode (alpha 0)
 MARGIN = (14, 8)                 # px left/right, top/bottom around the character grid
 # characters drawn as shapes (seamless blocks, connected lines, rounded corners)
-SHAPES = set("█▀▄▌▐━─│╭╮╰╯")
+SHAPES = set("█▀▄▌▐━─│╭╮╰╯▶◀●•⇢←→↑↓✓")
+FALLBACK_FONTS = ["segoeuisymbol", "seguisym", "dejavusansmono", "dejavusans", "notosanssymbols2", "arialunicodems"]
 WDA_NONE, WDA_MONITOR = 0x0, 0x1
 FONT_CANDIDATES = ["cascadiamono", "cascadiacode", "consolas", "lucidaconsole", "couriernew"]
 DISPLAY_FONTS = ["bahnschrift", "segoeuisemibold", "segoeui", "helveticaneue", "dejavusans", "arial"]
 CHROME_COLS = 9                  # columns the app leaves free at the top right for the window buttons
 GRIP = 18                        # px: bottom-right resize zone
 MIN_SIZE = (800, 460)
-GLASS_LEVELS = {"off": None, "frost": 0xB0, "clear": 0x70}   # tint alpha of the acrylic layer
+# level -> (DWM accent state, tint ABGR alpha, tint rgb, fallback window opacity)
+#   frost: acrylic blur under a milky, light tint - like frosted ice, the desktop is only a soft glow
+#   clear: plain blur, almost no tint - the desktop stays visible, only blurred
+GLASS_LEVELS = {"off": None,
+                "frost": (4, 0xC8, (46, 44, 54), 0.94),
+                "clear": (3, 0x28, (13, 11, 15), 0.80)}
 
 RED = (226, 36, 52)
 WHITE = (242, 240, 234)
 
 
 # ------------------------------------------------------------------ Windows glass (DWM)
-def _win_glass(hwnd, tint_alpha):
+def _win_glass(hwnd, style):
     """Acrylic blur behind a borderless window. Returns True if Windows accepted it."""
     from ctypes import wintypes
 
@@ -58,11 +64,11 @@ def _win_glass(hwnd, tint_alpha):
     user32 = ctypes.windll.user32
     fn = user32.SetWindowCompositionAttribute
     fn.argtypes = [wintypes.HWND, ctypes.POINTER(WCAD)]
-    on = tint_alpha is not None
-    # AABBGGRR tint over the blur: the wallet's near-black, at the chosen strength
-    tint = ((tint_alpha or 0) << 24) | (BG[2] << 16) | (BG[1] << 8) | BG[0]
+    on = style is not None
+    accent, alpha, rgb = (style[0], style[1], style[2]) if on else (0, 0, BG)
+    tint = (alpha << 24) | (rgb[2] << 16) | (rgb[1] << 8) | rgb[0]           # AABBGGRR
     ok = False
-    for state in ((4, 3) if on else (0,)):          # 4 = acrylic (Win10 1803+), 3 = plain blur
+    for state in ((accent, 3) if on else (0,)):     # 4 = acrylic (Win10 1803+), 3 = plain blur
         acc = ACCENT(state, 2 if on else 0, tint, 0)
         data = WCAD(19, ctypes.pointer(acc), ctypes.sizeof(acc))   # 19 = WCA_ACCENT_POLICY
         if fn(hwnd, ctypes.byref(data)):
@@ -84,18 +90,20 @@ class Confetti:
     def __init__(self):
         self.parts = []
         self.sprites = {}
+        self.palette = None              # (left, right) colours; None = red / white
 
     def _sprite(self, size):
-        s = self.sprites.get(size)
+        left, right = self.palette or (RED, WHITE)
+        s = self.sprites.get((size, left))
         if s is None:
             w, h = size * 2, size
             s = pygame.Surface((w, h), pygame.SRCALPHA)
             r = h // 2
-            pygame.draw.rect(s, RED, (0, 0, w // 2 + 1, h), border_top_left_radius=r, border_bottom_left_radius=r)
-            pygame.draw.rect(s, WHITE, (w // 2, 0, w - w // 2, h), border_top_right_radius=r,
+            pygame.draw.rect(s, left, (0, 0, w // 2 + 1, h), border_top_left_radius=r, border_bottom_left_radius=r)
+            pygame.draw.rect(s, right, (w // 2, 0, w - w // 2, h), border_top_right_radius=r,
                              border_bottom_right_radius=r)
             pygame.draw.line(s, (255, 255, 255), (max(1, r // 2), max(1, h // 4)), (w // 2 - 1, max(1, h // 4)))
-            self.sprites[size] = s
+            self.sprites[(size, left)] = s
         return s
 
     def burst(self, w, h, n=70):
@@ -217,11 +225,27 @@ class Window:
         return pygame.Rect(MARGIN[0] + c * self.cell_w, MARGIN[1] + r * self.cell_h, cols * self.cell_w,
                            rows * self.cell_h)
 
+    def _has(self, ch):
+        try:
+            m = self.font.metrics(ch)
+            return bool(m) and m[0] is not None
+        except Exception:
+            return True
+
+    def _fallback(self):
+        f = getattr(self, "_fb", None)
+        if f is None or f[0] != self.font_px:
+            path = next((p for p in (pygame.font.match_font(n) for n in FALLBACK_FONTS) if p), None)
+            f = (self.font_px, pygame.font.Font(path, self.font_px))
+            self._fb = f
+        return f[1]
+
     def _glyph(self, ch, rgb):
         key = (ch, rgb)
         g = self.glyphs.get(key)
         if g is None:
-            g = self.font.render(ch, True, rgb)
+            # a character the monospace font lacks would show as a box with a question mark
+            g = (self.font if self._has(ch) else self._fallback()).render(ch, True, rgb)
             self.glyphs[key] = g
             if len(self.glyphs) > 20000:
                 self.glyphs.clear()
@@ -262,6 +286,7 @@ class Window:
             self.confetti.draw(s)
         if self.glass_native:
             self._glass_alpha(s)
+        self._follow_drag()                      # latest mouse position right before the frame shows
         if not self.headless:
             pygame.display.flip()
 
@@ -276,7 +301,8 @@ class Window:
             r = (v >> 16) & 0xFF
             g = (v >> 8) & 0xFF
             b = v & 0xFF
-            a = np.minimum(255, np.maximum(np.maximum(r, g), b) * 3).astype(np.uint32)
+            k = 3 if self.glass == "frost" else 2          # clear ice: lighter panels, more see-through
+            a = np.minimum(255, np.maximum(np.maximum(r, g), b) * k).astype(np.uint32)
             v[...] = (v & 0x00FFFFFF) | (a << 24)
             del px, v
         except Exception:
@@ -382,16 +408,16 @@ class Window:
         self.glass_native = False
         if self.headless:
             return False
-        tint = GLASS_LEVELS[level]
+        style = GLASS_LEVELS[level]
         if os.name == "nt":
             try:
                 hwnd = pygame.display.get_wm_info()["window"]
-                self.glass_native = _win_glass(hwnd, tint)
+                self.glass_native = _win_glass(hwnd, style)
             except Exception:
                 self.glass_native = False
-        if not self.glass_native and self.win is not None:
-            try:                                     # no compositor blur here: plain translucency
-                self.win.opacity = 1.0 if tint is None else (0.92 if level == "frost" else 0.82)
+        if self.win is not None:
+            try:                                     # without a compositor blur: plain translucency
+                self.win.opacity = 1.0 if (style is None or self.glass_native) else style[3]
             except Exception:
                 pass
         return self.glass_native
@@ -415,6 +441,33 @@ class Window:
             s.fill(rgb, (x, my, cw, 1))
         elif ch == "│":
             s.fill(rgb, (mx, y, 1, chh))
+        elif ch in "▶◀⇢":                        # pointer / arrow triangles (missing in Consolas & Cascadia)
+            hh = max(3, int(chh * 0.30))
+            w2 = max(3, int(cw * 0.55))
+            x1 = x + (cw - w2) // 2
+            if ch == "◀":
+                pts = [(x1 + w2, my - hh), (x1 + w2, my + hh), (x1, my)]
+            else:
+                pts = [(x1, my - hh), (x1, my + hh), (x1 + w2, my)]
+            pygame.draw.polygon(s, rgb, pts)
+        elif ch in "←→↑↓":                       # thin arrows: shaft + head
+            hw = max(2, int(cw * 0.30))
+            if ch in "←→":
+                x1, x2 = x + 1, x + cw - 2
+                pygame.draw.line(s, rgb, (x1, my), (x2, my), 1)
+                tip, back = (x1, x1 + hw) if ch == "←" else (x2, x2 - hw)
+                pygame.draw.polygon(s, rgb, [(tip, my), (back, my - hw), (back, my + hw)])
+            else:
+                y1, y2 = y + chh // 5, y + chh - chh // 5
+                pygame.draw.line(s, rgb, (mx, y1), (mx, y2), 1)
+                tip, back = (y1, y1 + hw) if ch == "↑" else (y2, y2 - hw)
+                pygame.draw.polygon(s, rgb, [(mx, tip), (mx - hw, back), (mx + hw, back)])
+        elif ch == "✓":
+            pygame.draw.lines(s, rgb, False, [(x + cw * 0.15, my), (x + cw * 0.42, my + chh * 0.22),
+                                              (x + cw * 0.88, my - chh * 0.28)], 2)
+        elif ch in "●•":
+            r = max(2, int(min(cw, chh) * (0.32 if ch == "●" else 0.18)))
+            pygame.draw.circle(s, rgb, (mx, my), r)
         else:                                    # rounded corners: quarter ellipse between the two edges
             rx, ry = cw - cw // 2, chh // 2
             if ch == "╭":

@@ -158,6 +158,7 @@ class Store:
         self.seal = None
         self.restore_pending = False   # True from "restore" until the restore scan finished
         self.cursors = {}              # chain scan positions (ETH: last scanned block), not sealed
+        self.milestones = {}           # testnet checklist proofs, e.g. {"restore": timestamp}
         self._key = None               # sealing key - only while the data is approved
         self._pending_key = None       # unlocked, but data not approved yet: never re-seal
         self._lockfile = None
@@ -221,6 +222,7 @@ class Store:
                 pl.state, pl.error = "failed", "abandoned before the user confirmed it"
         self.restore_pending = bool(doc.get("restore_pending", False))
         self.cursors = dict(doc.get("cursors", {}))
+        self.milestones = dict(doc.get("milestones", {}))
         self.seal = doc.get("seal")
 
     def save(self):
@@ -238,6 +240,7 @@ class Store:
                 "next_change": self.next_change,
                 "restore_pending": self.restore_pending,
                 "cursors": self.cursors,
+                "milestones": self.milestones,
                 "seal": self.seal,
             }
             atomic_write(self.path, json.dumps(doc, indent=2))

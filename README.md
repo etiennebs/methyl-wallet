@@ -107,7 +107,7 @@ Both are on the [latest release](https://github.com/etiennebs/methyl-wallet/rele
 together with `SHA256SUMS.txt`. Check your download:
 
 ```powershell
-Get-FileHash .\MethylWallet-Setup-0.3.0.exe -Algorithm SHA256
+Get-FileHash .\MethylWallet-Setup-0.4.0.exe -Algorithm SHA256
 ```
 
 Your wallet data lives in `%APPDATA%\Methyl Wallet` and is kept when you
@@ -202,7 +202,7 @@ foreach ($t in "derive","vault","store","validate","restore","misc","utxo","engi
 - [x] Phase 2 - BTC/LTC monitor, payment reports, send, auto-forward
 - [x] Phase 3 - Solana + USDC send and auto-forward (gas tank pays fees + rent)
 - [x] Phase 4 - Ethereum + USDC send and auto-forward (staged gas-tank top-ups)
-- [ ] Phase 5 - real-coin round trips on every testnet, Codex review of phases 3-4, then mainnet
+- [~] Phase 5 - testnet checklist in the app (Settings > Testnet checklist): receive + send every coin, auto-forward incl. USDC via gas tank, restore from paper - completing it unlocks mainnet
 - [ ] **Planned** - Lightning Network mixer integration: 4-layer payment splitting and pooling through mixing with other users
 - [ ] Mainnet - after restore, send and forward are proven on testnet
 

@@ -31,7 +31,7 @@ DIGITS = {
     "3": ["▀▀█", " ▀█", "▀▀▀"], "4": ["█ █", "▀▀█", "  ▀"], "5": ["█▀▀", "▀▀█", "▀▀▀"],
     "6": ["█▀▀", "█▀█", "▀▀▀"], "7": ["▀▀█", "  █", "  ▀"], "8": ["█▀█", "█▀█", "▀▀▀"],
     "9": ["█▀█", "▀▀█", "▀▀▀"], ".": [" ", " ", "▄"], ",": [" ", " ", "▄"],
-    "€": ["▄▀▀", "█▀ ", "▀▀▀"], "$": ["▄█▀", "▀█▄", "▀█▀"], "-": ["   ", "▀▀▀", "   "], " ": [" ", " ", " "],
+    "€": [" ▄▀▀", "▀█▀ ", " ▀▀▀"], "$": ["▄█▀", "▀█▄", "▀█▀"], "-": ["   ", "▀▀▀", "   "], " ": [" ", " ", " "],
 }
 
 # 5-row wordmark font
@@ -49,13 +49,33 @@ FONT5 = {
 
 
 def big_text(cv, r, c, text, fg):
+    """Block digits. In the window, currency signs are drawn with a real font at the same
+    height (a 3x3 block euro is hard to read)."""
     x = c
+    pixel = getattr(cv, "pixel", False)
     for ch in text:
         g = DIGITS.get(ch, DIGITS[" "])
-        for i, row in enumerate(g):
-            cv.put(r + i, x, row, fg)
+        if pixel and ch in "€$":
+            cv.overlays.append(_currency_overlay(ch, r, x, len(g[0]), fg))
+        else:
+            for i, row in enumerate(g):
+                cv.put(r + i, x, row, fg)
         x += len(g[0]) + 1
     return x - c
+
+
+def _currency_overlay(ch, row, col, cols, fg):
+    def draw(surf, win):
+        import pygame
+        box = win.cell_rect(row, col, rows=3, cols=cols)
+        font = win.display_font(max(10, int(box.h * 1.18)))
+        g = font.render(ch, True, fg)
+        bb = g.get_bounding_rect()                      # ink only: fit the glyph to the 3 rows
+        ink = g.subsurface(bb)
+        scale = min(box.h / max(1, bb.h), box.w / max(1, bb.w))
+        ink = pygame.transform.smoothscale(ink, (max(1, int(bb.w * scale)), max(1, int(bb.h * scale))))
+        surf.blit(ink, (box.right - ink.get_width(), box.bottom - ink.get_height()))
+    return draw
 
 
 def big_width(text):
@@ -77,27 +97,74 @@ def mix(a, b, t):
 
 # ------------------------------------------------------------------ capsule
 class CapsuleView:
-    """The 3D capsule, re-rendered at most `fps` times per second into a cell grid."""
+    """The 3D capsule, rendered on a background thread so the window (and dragging it) stays
+    smooth: grid() returns the newest finished frame immediately."""
 
-    def __init__(self, fps=12):
+    def __init__(self, fps=24):
         self.red = pa.Half(-1.0, 0, 3, "20")
         self.white = pa.Half(1.0, 1, 2, "MPH")
         self.fps = fps
+        self.theme = "classic"               # "classic" (red/white) or "blue" (secret)
         self._cache = None
         self._key = None
-        self._t = 0.0
+        self._want = None
+        self._thread = None
+        self._lock = __import__("threading").Lock()
 
-    def grid(self, w, h, aspect, t=None, orient=None):
-        t = time.time() if t is None else t
-        key = (w, h, round(aspect, 2))
-        if self._cache is not None and key == self._key and t - self._t < 1.0 / self.fps and orient is None:
-            return self._cache
+    def _render(self, key, t, orient=None):
+        w, h, aspect = key
         scr = pa.Screen(w, h, aspect=aspect, fit=(4.4, 6.0))
         R = orient if orient is not None else pa.orient(-0.32, 0.55 * t, math.radians(23.5), 1.1 * t)
         g = scr.grid([(*hh.world(0, 0, R), hh.M) for hh in (self.red, self.white)])
-        if orient is None:
-            self._cache, self._key, self._t = g, key, t
-        return g
+        return recolor(g, self.theme)
+
+    def _loop(self):
+        while True:
+            with self._lock:
+                key = self._want
+            t0 = time.time()
+            if key is not None:
+                try:
+                    g = self._render(key, t0)
+                    with self._lock:
+                        self._cache, self._key = g, key
+                except Exception:
+                    pass
+            time.sleep(max(0.004, 1.0 / self.fps - (time.time() - t0)))
+
+    def grid(self, w, h, aspect, t=None, orient=None):
+        key = (w, h, round(aspect, 2))
+        if orient is not None or t is not None:          # explicit pose: render synchronously
+            return self._render(key, time.time() if t is None else t, orient)
+        with self._lock:
+            self._want = key
+            cached, ckey = self._cache, self._key
+        if self._thread is None:
+            import threading
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="capsule")
+            self._thread.start()
+        if cached is None or ckey != key:                # first frame / resized: render now
+            cached = self._render(key, time.time())
+            with self._lock:
+                self._cache, self._key = cached, key
+        return cached
+
+
+def recolor(grid, theme):
+    """Secret theme: the red half turns blue."""
+    if theme != "blue":
+        return grid
+    out = []
+    for row in grid:
+        nr = []
+        for cell in row:
+            if cell is not None:
+                ch, (r, g, b) = cell
+                if r > g + 40 and r > b + 40:
+                    cell = (ch, (int(b * 0.6), int(r * 0.55), r))
+            nr.append(cell)
+        out.append(nr)
+    return out
 
 
 # ------------------------------------------------------------------ intro
@@ -210,11 +277,78 @@ def wordmark_overlay(row, fade):
     return draw
 
 
+class DoseScreen:
+    """(secret) The capsule opens, the beads pour out, it closes again in the other colour."""
+    hint = ""
+    sensitive = False
+    fullscreen = True
+
+    def __init__(self, app, on_done):
+        self.app, self.on_done = app, on_done
+        rng = np.random.default_rng(7)
+        self.red = pa.Half(-1.0, 0, 3, "20")
+        self.white = pa.Half(1.0, 1, 2, "MPH")
+        self.R0 = pa.orient(-0.28, 0.35, 0.0, 0)
+        self.seps, self.angs, self.frames, self.bead_mat = pa.simulate(self.R0, rng)
+        self.F = len(self.frames)
+        self.old = app.capsule.theme
+        self.new = "blue" if self.old == "classic" else "classic"
+        self.t0 = None
+        self.burst = False
+
+    def draw(self, cv, r0, h):
+        if self.t0 is None:
+            self.t0 = time.time()
+        f = int((time.time() - self.t0) * pa.FPS)
+        total = 2 * self.F + 75
+        if f >= total:
+            self.finish()
+            return
+        aspect = self.app.win.aspect if getattr(self.app, "win", None) else 2.0
+        ph = h - 6
+        scr = pa.Screen(cv.w, ph, aspect=aspect, fit=(6.6, 9.8))
+        if f < self.F:                                   # opening: the story played forward
+            i, theme = f, self.old
+        elif f < self.F + 30:                            # empty, open - a pause
+            i, theme = self.F - 1, self.old
+        else:                                            # closing again, new colour
+            i, theme = max(0, 2 * self.F + 29 - f), self.new
+        sh = [(*hh.world(self.seps[i], self.angs[i], self.R0), hh.M) for hh in (self.red, self.white)]
+        cv.grid(r0, 0, recolor(scr.grid(sh, self.frames[i], self.bead_mat), theme))
+        if f >= 2 * self.F + 30:
+            if not self.burst and getattr(self.app, "win", None) is not None:
+                self.burst = True
+                self.app.win.confetti.palette = BLUE_PAIR if self.new == "blue" else None
+                self.app.win.burst()
+            k = min(1.0, (f - 2 * self.F - 30) / 25)
+            msg = "night dose: the capsule turned blue" if self.new == "blue" else "back to the classic capsule"
+            cv.center(r0 + ph + 2, msg, mix(BG, (120, 170, 255) if self.new == "blue" else RED, k))
+            cv.center(r0 + ph + 3, "(same code again switches back)", mix(BG, DIM, k))
+
+    def finish(self):
+        app = self.app
+        app.capsule.theme = self.new
+        app.cfg["capsule"] = self.new
+        try:
+            from .app import save_config
+            save_config(app.cfg)
+        except Exception:
+            pass
+        self.on_done()
+
+    def key(self, k):
+        self.finish()
+
+
+BLUE_PAIR = ((60, 110, 235), (240, 240, 234))
+
+
 # ------------------------------------------------------------------ chrome
 def header(app, cv):
     w = cv.w
     # capsule glyph + wordmark
-    cv.put(0, 2, "▐████", RED)
+    cap = getattr(getattr(app, "capsule", None), "theme", "classic")
+    cv.put(0, 2, "▐████", BLUE_PAIR[0] if cap == "blue" else RED)
     cv.put(0, 7, "████▌", WHITE)
     cv.put(0, 14, "METHYL", RED)
     cv.put(0, 21, "WALLET", WHITE)
