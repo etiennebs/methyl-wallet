@@ -1,5 +1,7 @@
 -r requirements.txt
-# tests (independent signature verification)
+# tests
+pytest
+# independent signature verification
 python-bitcointx==1.1.5
 # packaging
 pyinstaller

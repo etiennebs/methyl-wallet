@@ -107,7 +107,7 @@ Both are on the [latest release](https://github.com/etiennebs/methyl-wallet/rele
 together with `SHA256SUMS.txt`. Check your download:
 
 ```powershell
-Get-FileHash .\MethylWallet-Setup-0.2.0.exe -Algorithm SHA256
+Get-FileHash .\MethylWallet-Setup-0.3.0.exe -Algorithm SHA256
 ```
 
 Your wallet data lives in `%APPDATA%\Methyl Wallet` and is kept when you

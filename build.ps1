@@ -10,10 +10,8 @@ if (-not (Test-Path ".venv")) { py -3.13 -m venv .venv }
 & .venv\Scripts\python -m pip install -q -r requirements-dev.txt
 
 Write-Host "== tests"
-foreach ($t in "derive", "vault", "store", "validate", "restore", "misc", "utxo", "engine") {
-    & .venv\Scripts\python "tests\test_$t.py"
-    if ($LASTEXITCODE -ne 0) { throw "tests\test_$t.py failed" }
-}
+& .venv\Scripts\python -m pytest -q tests
+if ($LASTEXITCODE -ne 0) { throw "tests failed" }
 
 Write-Host "== PyInstaller"
 & .venv\Scripts\pyinstaller methyl-wallet.spec --noconfirm --log-level WARN
