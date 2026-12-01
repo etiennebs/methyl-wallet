@@ -1,0 +1,207 @@
+"""Visual identity: the red/white Methylphenidat capsule.
+
+* CapsuleView  - the real 3D capsule renderer, spinning in a panel
+* IntroScreen  - startup: beads stream into the two halves, the capsule closes,
+                 the wordmark fades in (no glitch text, no background clutter)
+* big_text     - 3-row block digits for the total balance
+* header / footer drawing
+"""
+import math
+import re
+import time
+
+import numpy as np
+
+from . import pill_anim as pa
+
+RED = (226, 36, 52)
+RED_DIM = (120, 22, 32)
+WHITE = (242, 240, 234)
+GREY = (138, 136, 146)
+DIM = (82, 80, 92)
+FAINT = (44, 40, 48)
+CHIP_BG = (30, 27, 33)
+YELLOW = (246, 204, 70)
+
+# 3x3 block digits (half blocks give round, compact numerals)
+DIGITS = {
+    "0": ["█▀█", "█ █", "▀▀▀"], "1": ["▀█ ", " █ ", "▀▀▀"], "2": ["▀▀█", "█▀▀", "▀▀▀"],
+    "3": ["▀▀█", " ▀█", "▀▀▀"], "4": ["█ █", "▀▀█", "  ▀"], "5": ["█▀▀", "▀▀█", "▀▀▀"],
+    "6": ["█▀▀", "█▀█", "▀▀▀"], "7": ["▀▀█", "  █", "  ▀"], "8": ["█▀█", "█▀█", "▀▀▀"],
+    "9": ["█▀█", "▀▀█", "▀▀▀"], ".": [" ", " ", "▄"], ",": [" ", " ", "▄"],
+    "€": ["▄▀▀", "█▀ ", "▀▀▀"], "$": ["▄█▀", "▀█▄", "▀█▀"], "-": ["   ", "▀▀▀", "   "], " ": [" ", " ", " "],
+}
+
+# 5-row wordmark font
+FONT5 = {
+    "M": ["█▄ ▄█", "█ ▀ █", "█   █", "█   █", "▀   ▀"],
+    "E": ["█▀▀▀▀", "█    ", "█▀▀▀ ", "█    ", "▀▀▀▀▀"],
+    "T": ["▀▀█▀▀", "  █  ", "  █  ", "  █  ", "  ▀  "],
+    "H": ["█   █", "█   █", "█▀▀▀█", "█   █", "▀   ▀"],
+    "Y": ["█   █", "▀▄ ▄▀", "  █  ", "  █  ", "  ▀  "],
+    "L": ["█    ", "█    ", "█    ", "█    ", "▀▀▀▀▀"],
+    "W": ["█   █", "█   █", "█ ▄ █", "█▀ ▀█", "▀   ▀"],
+    "A": ["▄▀▀▀▄", "█   █", "█▀▀▀█", "█   █", "▀   ▀"],
+    " ": ["   ", "   ", "   ", "   ", "   "],
+}
+
+
+def big_text(cv, r, c, text, fg):
+    x = c
+    for ch in text:
+        g = DIGITS.get(ch, DIGITS[" "])
+        for i, row in enumerate(g):
+            cv.put(r + i, x, row, fg)
+        x += len(g[0]) + 1
+    return x - c
+
+
+def big_width(text):
+    return sum(len(DIGITS.get(ch, DIGITS[" "])[0]) + 1 for ch in text)
+
+
+def wordmark_rows(text):
+    rows = [""] * 5
+    for i, ch in enumerate(text):
+        for r in range(5):
+            rows[r] += FONT5[ch][r] + (" " if i < len(text) - 1 else "")
+    return rows
+
+
+def mix(a, b, t):
+    t = max(0.0, min(1.0, t))
+    return tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+
+
+# ------------------------------------------------------------------ capsule
+class CapsuleView:
+    """The 3D capsule, re-rendered at most `fps` times per second into a cell grid."""
+
+    def __init__(self, fps=12):
+        self.red = pa.Half(-1.0, 0, 3, "20")
+        self.white = pa.Half(1.0, 1, 2, "MPH")
+        self.fps = fps
+        self._cache = None
+        self._key = None
+        self._t = 0.0
+
+    def grid(self, w, h, aspect, t=None, orient=None):
+        t = time.time() if t is None else t
+        key = (w, h, round(aspect, 2))
+        if self._cache is not None and key == self._key and t - self._t < 1.0 / self.fps and orient is None:
+            return self._cache
+        scr = pa.Screen(w, h, aspect=aspect, fit=(4.4, 6.0))
+        R = orient if orient is not None else pa.orient(-0.32, 0.55 * t, math.radians(23.5), 1.1 * t)
+        g = scr.grid([(*hh.world(0, 0, R), hh.M) for hh in (self.red, self.white)])
+        if orient is None:
+            self._cache, self._key, self._t = g, key, t
+        return g
+
+
+# ------------------------------------------------------------------ intro
+class IntroScreen:
+    """Beads stream into the open halves, the capsule closes and turns, the wordmark fades in."""
+    hint = "[any key] skip"
+    sensitive = False
+
+    def __init__(self, app, on_done):
+        self.app, self.on_done = app, on_done
+        rng = np.random.default_rng(pa.SEED)
+        self.red = pa.Half(-1.0, 0, 3, "20")
+        self.white = pa.Half(1.0, 1, 2, "MPH")
+        self.start = (-0.28, 0.35, 0.0)
+        self.R0 = pa.orient(*self.start, 0)
+        self.seps, self.angs, self.frames, self.bead_mat = pa.simulate(self.R0, rng)
+        self.t0 = None
+        self.F = len(self.frames)
+        self.total = self.F + 12 + 105            # frames: assembly + pause + turn/wordmark
+
+    def draw(self, cv, r0, h):
+        if self.t0 is None:
+            self.t0 = time.time()
+        f = int((time.time() - self.t0) * pa.FPS)
+        if f >= self.total:
+            self.on_done()
+            return
+        aspect = self.app.win.aspect if getattr(self.app, "win", None) else 2.0
+        logo_h = 9 if h >= 26 else 0
+        ph = h - logo_h
+        z = pa.ease(max(0, f - self.F) / 60) if f >= self.F else 0.0
+        scr = pa.Screen(cv.w, ph, aspect=aspect, fit=(6.6 - 2.2 * z, 9.8 - 3.4 * z))
+        if f < self.F:                                       # assembly (story played backwards)
+            i = self.F - 1 - f
+            sh = [(*hh.world(self.seps[i], self.angs[i], self.R0), hh.M) for hh in (self.red, self.white)]
+            g = scr.grid(sh, self.frames[i], self.bead_mat)
+        else:
+            k = f - self.F
+            t = pa.ease(max(0, k - 12) / 70)
+            view = self.start[0] + (pa.VIEW_END - self.start[0]) * t
+            yaw = self.start[1] + pa.TURN_SPEED * max(0, k - 12) * t
+            phi = pa.SPIN_SPEED * max(0, k - 12) * t
+            R = pa.orient(view, yaw, math.radians(pa.TILT_DEG) * t, phi)
+            g = scr.grid([(*hh.world(0, 0, R), hh.M) for hh in (self.red, self.white)])
+        cv.grid(r0, 0, g)
+        if logo_h and f >= self.F:
+            k = f - self.F - 12
+            fade = max(0.0, min(1.0, k / 40))
+            rows = wordmark_rows("METHYL WALLET")
+            w = len(rows[0])
+            split = len(wordmark_rows("METHYL")[0]) + 1
+            c0 = max(0, (cv.w - w) // 2)
+            y = r0 + ph
+            for i, row in enumerate(rows):
+                cv.put(y + i, c0, row[:split], mix((13, 11, 15), RED, fade))
+                cv.put(y + i, c0 + split, row[split:], mix((13, 11, 15), WHITE, fade))
+            sub = "Methylphenidat  ·  C14H19NO2  ·  private multi-chain wallet"
+            cv.put(y + 6, max(0, (cv.w - len(sub)) // 2), sub, mix((13, 11, 15), GREY, max(0, (k - 20) / 40)))
+
+    def key(self, k):
+        self.on_done()
+
+
+# ------------------------------------------------------------------ chrome
+def header(app, cv):
+    w = cv.w
+    # capsule glyph + wordmark
+    cv.put(0, 2, "▐████", RED)
+    cv.put(0, 7, "████▌", WHITE)
+    cv.put(0, 14, "METHYL", RED)
+    cv.put(0, 21, "WALLET", WHITE)
+    if w >= 90:
+        cv.put(0, 29, "·  Methylphenidat", DIM)
+    x = w - 2
+    clock = time.strftime("%H:%M")
+    x -= len(clock)
+    cv.put(0, x, clock, GREY)
+    locked = app.seed is None
+    lab = " locked " if locked else " unlocked "
+    x -= len(lab) + 2
+    cv.fill(0, x, x + len(lab), CHIP_BG)
+    cv.put(0, x, lab, GREY if locked else (120, 220, 150))
+    net = " TESTNET " if app.network == "test" else " MAINNET "
+    x -= len(net) + 2
+    cv.fill(0, x, x + len(net), (70, 58, 18) if app.network == "test" else RED_DIM)
+    cv.put(0, x, net, YELLOW if app.network == "test" else WHITE)
+    cv.hline(1, 0, w, FAINT)
+
+
+_CHIP = re.compile(r"\[([^\]]+)\]\s*([^\[]*)")
+
+
+def footer(app, cv, hint, status="", status_fg=DIM):
+    h, w = cv.h, cv.w
+    cv.hline(h - 2, 0, w, FAINT)
+    x = 1
+    for key, label in _CHIP.findall(hint or ""):
+        label = label.strip()
+        need = len(key) + 2 + len(label) + 3
+        if x + need > w - len(status) - 4:
+            break
+        cv.fill(h - 1, x, x + len(key) + 2, CHIP_BG)
+        cv.put(h - 1, x + 1, key, RED)
+        cv.put(h - 1, x + len(key) + 3, label, GREY)
+        x += need
+    if not _CHIP.findall(hint or "") and hint:
+        cv.put(h - 1, 2, hint[: w - len(status) - 6], GREY)
+    if status:
+        cv.put(h - 1, w - len(status) - 2, status, status_fg)

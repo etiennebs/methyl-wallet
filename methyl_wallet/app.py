@@ -1,0 +1,1226 @@
+"""Methyl Wallet - terminal application.
+
+Phase 1: vault, receive, addresses, balances, settings, restore scan,
+integrity-sealed forward policy.
+Phase 2: BTC/LTC payment monitor + reports, send, auto-forward (chainmon.py, ui_send.py).
+"""
+import json
+import os
+import random
+import sys
+import threading
+import time
+
+import segno
+
+from . import balances, derive, recovery, term, vault
+from . import look
+from .net import EXPLORERS, Http
+from .prices import SOURCE as PRICE_SOURCE, Prices
+from .store import GAP_LIMIT, AddressRec, Store, StoreLocked, seal_key
+from .term import (BLUE, CYAN, DIM, GREEN, GREY, RED, WHITE, YELLOW, Canvas)
+from .validate import validate
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA = os.path.join(ROOT, "data")
+CONFIG = os.path.join(DATA, "config.json")
+MAINNET_ENABLED = False          # unlocked after phase 2 exit criteria (DESIGN.md §9)
+
+ASSET_INFO = {
+    "BTC": ("Bitcoin", (247, 147, 26)),
+    "LTC": ("Litecoin", (191, 191, 191)),
+    "ETH": ("Ethereum", (130, 140, 255)),
+    "USDC-ETH": ("USDC on Ethereum", (39, 117, 202)),
+    "SOL": ("Solana", (153, 69, 255)),
+    "USDC-SOL": ("USDC on Solana", (39, 117, 202)),
+}
+REFRESH_SEC = 45
+STALE_SEC = 3 * REFRESH_SEC + 30
+
+
+def load_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"network": "test"}
+
+
+def save_config(cfg):
+    vault.atomic_write(CONFIG, json.dumps(cfg, indent=2))
+
+
+def qr_rows(text):
+    """QR code as half-block rows (light modules drawn, dark = terminal background)."""
+    q = segno.make(text, error="m")
+    m = [[not bool(v) for v in row] for row in q.matrix_iter(scale=1, border=2)]
+    if len(m) % 2:
+        m.append([True] * len(m[0]))
+    rows = []
+    for y in range(0, len(m), 2):
+        line = ""
+        for top, bot in zip(m[y], m[y + 1]):
+            line += "█" if top and bot else "▀" if top else "▄" if bot else " "
+        rows.append(line)
+    return rows
+
+
+def short(a, n=10):
+    return a if len(a) <= 2 * n + 1 else a[:n] + "…" + a[-n:]
+
+
+def fiat(x, cur="€"):
+    return "-" if x is None else f"{cur}{x:,.2f}"
+
+
+# =============================================================== screens
+class Screen:
+    app = None
+    hint = ""
+
+    def draw(self, cv, r0, h):
+        pass
+
+    def key(self, k):
+        pass
+
+
+class Message(Screen):
+    def __init__(self, title, lines, then, color=WHITE):
+        self.title, self.lines, self.then, self.color = title, lines, then, color
+        self.hint = "[Enter] continue"
+
+    def draw(self, cv, r0, h):
+        w = min(cv.w - 4, max(60, max(len(x) for x in self.lines) + 6))
+        c0 = (cv.w - w) // 2
+        cv.box(r0 + 2, c0, len(self.lines) + 4, w, self.title, DIM, self.color)
+        for i, ln in enumerate(self.lines):
+            cv.put(r0 + 4 + i, c0 + 3, ln, WHITE)
+
+    def key(self, k):
+        if k in ("enter", "esc", " "):
+            self.app.goto(self.then() if callable(self.then) else self.then)
+
+
+class Prompt(Screen):
+    """Single-line input. validator(text) -> (ok, value, message).
+    A message starting with 'WARN:' needs a second Enter to accept."""
+
+    def __init__(self, title, label, on_ok, on_cancel=None, mask=False, validator=None,
+                 info=(), initial=""):
+        self.title, self.label, self.on_ok, self.on_cancel = title, label, on_ok, on_cancel
+        self.mask, self.validator, self.info = mask, validator, list(info)
+        self.text = initial
+        self.err = ""
+        self.warned_for = None
+        self.hint = "[Enter] ok   [Esc] cancel   [Ctrl+V] paste"
+
+    def draw(self, cv, r0, h):
+        w = min(cv.w - 4, 100)
+        c0 = (cv.w - w) // 2
+        hh = 9 + len(self.info)
+        cv.box(r0 + 2, c0, hh, w, self.title, DIM, RED)
+        for i, ln in enumerate(self.info):
+            cv.put(r0 + 4 + i, c0 + 3, ln, GREY)
+        y = r0 + 4 + len(self.info) + (1 if self.info else 0)
+        cv.put(y, c0 + 3, self.label, WHITE)
+        shown = "•" * len(self.text) if self.mask else self.text
+        shown = shown[-(w - 8):]
+        cv.put(y + 1, c0 + 3, "> " + shown + ("█" if int(time.time() * 2) % 2 else " "), CYAN)
+        if self.err:
+            cv.put(y + 3, c0 + 3, self.err[: w - 6], YELLOW)
+
+    def key(self, k):
+        if k == "enter":
+            if self.validator:
+                ok, val, msg = self.validator(self.text)
+                if not ok:
+                    self.err = msg
+                    return
+                if msg.startswith("WARN:") and self.warned_for != self.text:
+                    self.warned_for = self.text
+                    self.err = msg[5:].strip() + "   - press Enter again to accept"
+                    return
+            else:
+                val = self.text
+            self.on_ok(val)
+        elif k == "esc":
+            if self.on_cancel:
+                self.on_cancel()
+        elif k == "backspace":
+            self.text = self.text[:-1]
+            self.err = ""
+        elif k == "ctrl-v":
+            self.text += Screen.app.paste().strip()
+        elif isinstance(k, str) and len(k) == 1 and k.isprintable():
+            self.text += k
+            self.err = ""
+
+
+class Menu(Screen):
+    """Vertical list of (label, callback, detail)."""
+
+    def __init__(self, title, items, on_back, info=()):
+        self.title, self.items, self.on_back, self.info = title, items, on_back, list(info)
+        self.sel = 0
+        self.hint = "[↑↓] choose   [Enter] select   [Esc] back"
+
+    def draw(self, cv, r0, h):
+        w = min(cv.w - 4, 96)
+        c0 = (cv.w - w) // 2
+        cv.box(r0 + 1, c0, len(self.items) + 4 + len(self.info), w, self.title, DIM, RED)
+        for i, ln in enumerate(self.info):
+            cv.put(r0 + 3 + i, c0 + 3, ln, GREY)
+        y0 = r0 + 3 + len(self.info)
+        for i, it in enumerate(self.items):
+            label, detail = it[0], (it[2] if len(it) > 2 else "")
+            sel = i == self.sel
+            cv.put(y0 + i, c0 + 3, ("▶ " if sel else "  ") + label, RED if sel else WHITE)
+            if detail:
+                cv.put(y0 + i, c0 + 36, str(detail)[: w - 40], CYAN if sel else GREY)
+
+    def key(self, k):
+        if k == "up":
+            self.sel = (self.sel - 1) % len(self.items)
+        elif k == "down":
+            self.sel = (self.sel + 1) % len(self.items)
+        elif k == "enter":
+            self.items[self.sel][1]()
+        elif k == "esc" and self.on_back:
+            self.on_back()
+
+
+class Delegate(Screen):
+    """Screen that shows an inner (changing) prompt."""
+    inner = None
+
+    @property
+    def hint(self):
+        return self.inner.hint
+
+    def draw(self, cv, r0, h):
+        self.inner.draw(cv, r0, h)
+
+    def key(self, k):
+        self.inner.key(k)
+
+
+# ---------------------------------------------------------------- setup
+class Welcome(Menu):
+    def __init__(self):
+        super().__init__("WELCOME", [
+            ("Create a new wallet", lambda: self.app.goto(ShowSeed(derive.new_mnemonic()))),
+            ("Restore from 12/24 words", lambda: self.app.goto(RestoreWords())),
+            ("Quit", lambda: self.app.quit()),
+        ], None, info=["No wallet found on this network. Everything stays on this PC."])
+
+
+class RestoreWords(Delegate):
+    sensitive = True                       # typed words are hidden from screenshots
+
+    def __init__(self, initial=""):
+        self.inner = Prompt("RESTORE", "Enter your recovery words, separated by spaces:", self._ok,
+                            lambda: self.app.goto(Welcome()), initial=initial,
+                            validator=lambda t: (derive.is_valid_mnemonic(t.lower()), t,
+                                                 "not a valid BIP39 phrase (check words and order)"))
+
+    def _ok(self, words):
+        words = " ".join(words.split()).lower()
+        self.app.goto(SetPassword(words, restored=True,
+                                  back=lambda: self.app.goto(RestoreWords(words))))
+
+
+class ShowSeed(Screen):
+    sensitive = True                       # window turns black in screenshots / screen sharing
+
+    def __init__(self, words):
+        self.words = words.split()
+        self.hint = "[Enter] I wrote them down   [Esc] cancel setup"
+
+    def draw(self, cv, r0, h):
+        w = min(cv.w - 4, 88)
+        c0 = (cv.w - w) // 2
+        cv.box(r0 + 1, c0, 17, w, "YOUR RECOVERY PHRASE", DIM, RED)
+        cv.put(r0 + 3, c0 + 3, "Write these 24 words on paper, in order. They ARE your money:", WHITE)
+        cv.put(r0 + 4, c0 + 3, "anyone with them can take everything; without them a lost PC = lost funds.", GREY)
+        colw = (w - 8) // 3
+        for i, wd in enumerate(self.words):
+            col, row = divmod(i, 8)
+            x = c0 + 5 + col * colw
+            cv.put(r0 + 6 + row, x, f"{i + 1:>2}", DIM)
+            cv.put(r0 + 6 + row, x + 4, wd, WHITE)
+        cv.put(r0 + 15, c0 + 3, "Screenshots of this window come out black. Never photograph these words."[: w - 6], RED)
+
+    def key(self, k):
+        if k == "enter":
+            self.app.goto(VerifySeed(self.words))
+        elif k == "esc":
+            self.app.goto(Welcome())
+
+
+class VerifySeed(Delegate):
+    N_CHECK = 4
+    sensitive = True
+
+    def __init__(self, words):
+        self.words = words
+        self.ask = sorted(random.sample(range(len(words)), self.N_CHECK))
+        self.step = 0
+        self.inner = self._make()
+
+    def _make(self):
+        n = self.ask[self.step]
+        return Prompt("CHECK YOUR BACKUP", f"Type word #{n + 1}  ({self.step + 1}/{self.N_CHECK}):", self._ok,
+                      lambda: self.app.goto(ShowSeed(" ".join(self.words))),
+                      validator=lambda t: (t.strip().lower() == self.words[n], t,
+                                           "that is not the right word - [Esc] shows the words again"))
+
+    def _ok(self, _):
+        self.step += 1
+        if self.step == len(self.ask):
+            self.app.goto(SetPassword(" ".join(self.words),
+                                      back=lambda: self.app.goto(ShowSeed(" ".join(self.words)))))
+        else:
+            self.inner = self._make()
+
+
+class SetPassword(Delegate):
+    """Esc steps back: on 'repeat' -> edit the first password (pre-filled);
+    on the first password -> back to the words. Setup is never silently thrown away."""
+
+    def __init__(self, words, restored=False, back=None):
+        self.words, self.restored, self.back = words, restored, back
+        self.first = ""
+        self._ask_first()
+
+    def _ask_first(self):
+        self.inner = Prompt("SET PASSWORD",
+                            f"Password (min {vault.MIN_PASSWORD_LEN} characters) - encrypts the seed on this PC:",
+                            self._got1, self._back_out, mask=True, initial=self.first,
+                            validator=lambda t: (len(t) >= vault.MIN_PASSWORD_LEN, t, "too short"),
+                            info=["[Esc] goes back one step."])
+
+    def _back_out(self):
+        if self.back:
+            self.back()
+        else:
+            self.app.goto(Welcome())
+
+    def _got1(self, pw):
+        self.first = pw
+        self.inner = Prompt("SET PASSWORD", "Repeat the password:", self._got2, self._ask_first, mask=True,
+                            validator=lambda t: (t == self.first, t,
+                                                 "does not match - type it again, or [Esc] to edit the first one"),
+                            info=["[Esc] edits the first password."])
+
+    def _got2(self, pw):
+        self.app.goto(Message("WORKING", ["Encrypting the vault (scrypt, ~1 s)…"], lambda: Dashboard()))
+        self.app.redraw()
+        try:
+            vault.create(self.app.vault_path, self.words, pw)
+        except vault.VaultError as e:
+            self.app.goto(Message("ERROR", [str(e)], Welcome(), YELLOW))
+            return
+        self.app.unlocked(self.words, restored=self.restored)
+
+
+class Unlock(Delegate):
+    def __init__(self):
+        self.fails = 0
+        self.inner = Prompt("UNLOCK", "Password:", self._try, lambda: self.app.quit(), mask=True,
+                            info=["Methyl Wallet is locked."])
+
+    def _try(self, pw):
+        try:
+            words = vault.unlock(self.app.vault_path, pw)
+        except vault.WrongPassword:
+            self.fails += 1
+            time.sleep(min(8, 2 ** self.fails / 4))
+            self.inner.text, self.inner.err = "", f"wrong password or damaged vault ({self.fails})"
+            return
+        except vault.VaultError as e:
+            self.inner.err = str(e)
+            return
+        self.app.unlocked(words)
+
+
+class IntegrityReview(Screen):
+    """Shown when the forward policy / address list is not covered by a valid seal."""
+
+    def __init__(self, foreign, missing_seal):
+        self.foreign, self.missing_seal = foreign, missing_seal
+        self.hint = "[A] I checked everything - approve & seal   [Esc] continue with auto-forward disabled"
+
+    def draw(self, cv, r0, h):
+        app = self.app
+        s = app.store
+        cv.box(r0, 1, h, cv.w - 2, "INTEGRITY CHECK FAILED" if not self.missing_seal else "REVIEW WALLET DATA", DIM, YELLOW)
+        y = r0 + 2
+        msg = ("wallet.json has no integrity seal yet (created by an older version)." if self.missing_seal else
+               "wallet.json was changed while the wallet was locked (or by another program).")
+        cv.put(y, 4, msg, YELLOW)
+        cv.put(y + 1, 4, "Auto-forward stays OFF until you confirm that these forward targets are yours:", WHITE)
+        y += 3
+        cv.put(y, 4, "default forward targets", DIM)
+        for i, a in enumerate(derive.ASSETS):
+            cv.put(y + 1 + i, 6, f"{a:<10}", GREY)
+            cv.put(y + 1 + i, 17, s.settings["default_forward"].get(a) or "not set", WHITE)
+        y += 8
+        cv.put(y, 4, f"auto-forward: {'ON' if s.settings['autoforward'] else 'OFF'}   "
+                     f"fee cap: {s.settings['fee_cap_pct']} %", GREY)
+        y += 2
+        cv.put(y, 4, "addresses with their own forward target", DIM)
+        own = [a for a in s.addresses if a.forward_to]
+        for i, a in enumerate(own[: max(0, h - (y - r0) - 8)]):
+            cv.put(y + 1 + i, 6, f"{a.asset:<10}#{a.index:<5}{short(a.address, 12)}  →  {a.forward_to}", WHITE)
+        if not own:
+            cv.put(y + 1, 6, "none", GREY)
+        if self.foreign:
+            yy = r0 + h - 3 - min(3, len(self.foreign))
+            cv.put(yy, 4, f"{len(self.foreign)} address(es) do NOT belong to your seed - they are marked FOREIGN, never use them:", RED)
+            for i, a in enumerate(self.foreign[:3]):
+                cv.put(yy + 1 + i, 6, f"{a.asset} #{a.index} {a.address}", RED)
+
+    def key(self, k):
+        k = k.lower() if isinstance(k, str) and len(k) == 1 else k
+        if k == "a" and not self.foreign:
+            self.app.store.approve_and_seal()
+            self.app.integrity_ok = True
+            self.app.goto(Dashboard())
+        elif k == "a":
+            self.app.goto(Message("CANNOT APPROVE", ["Foreign addresses were found in wallet.json.",
+                                                    "Remove data/<network>/wallet.json and restore from your words",
+                                                    "(the restore scan finds all your real addresses)."],
+                                  Dashboard(), RED))
+        elif k == "esc":
+            self.app.goto(Dashboard())
+
+
+class RestoreScan(Screen):
+    hint = "scanning the blockchains for addresses this seed used before…"
+
+    def __init__(self):
+        self.msg = "starting"
+        self.done = None
+        self.started = False
+
+    def draw(self, cv, r0, h):
+        if not self.started:
+            self.started = True
+            threading.Thread(target=self._run, daemon=True).start()
+        w = 90
+        c0 = (cv.w - w) // 2
+        cv.box(r0 + 2, c0, 9, w, "RESTORE SCAN", DIM, RED)
+        cv.put(r0 + 4, c0 + 3, "Looking for addresses your seed used before, so none is handed out twice.", WHITE)
+        cv.put(r0 + 5, c0 + 3, f"Stops after {GAP_LIMIT} unused addresses in a row per chain.", GREY)
+        cv.put(r0 + 7, c0 + 3, self.msg[: w - 6], CYAN)
+        if self.done:
+            cv.put(r0 + 8, c0 + 3, "[Enter] continue", GREEN)
+
+    def _run(self):
+        app = self.app
+        # capture everything up front: a lock / network switch during the scan must not
+        # make this worker write into another network's store (Codex re-review N3)
+        gen, seed, network, http, s = app.gen, app.seed, app.network, app.http, app.store
+        found, nxt, errors = recovery.scan(seed, network, http, progress=lambda m: setattr(self, "msg", m))
+        with s.lock:
+            if app.gen != gen:
+                self.msg = "scan abandoned (wallet locked or network switched) - it restarts on next unlock"
+                return
+            for rec in found:
+                if not s.find_address(rec.address, rec.asset):
+                    s.addresses.append(rec)
+            for c, i in nxt.items():
+                s.next_index[c] = max(s.next_index[c], i)
+            if not any("scan stopped" in e for e in errors):       # unknown runs / max index keep it pending
+                s.restore_pending = False
+            s.save()
+        if s.restore_pending:
+            self.msg = (f"found {len(found)} so far, but the network failed - receiving stays blocked "
+                        "until Settings > Rescan completes")
+        else:
+            self.msg = (f"found {len(found)} used address record(s); new addresses continue after the highest used index"
+                        + (f"   ({len(errors)} lookups needed retries)" if errors else ""))
+        self.done = True
+        app.refresh_now()
+
+    def key(self, k):
+        if self.done and k == "enter":
+            self.app.goto(Dashboard())
+
+
+# ---------------------------------------------------------------- dashboard
+class Dashboard(Screen):
+    hint = "[R] receive [S] send [A] addresses [T] activity [G] settings [L] lock [Q] quit"
+
+    def draw(self, cv, r0, h):
+        app = self.app
+        W = cv.w
+        wide = W >= 118 and h >= 24
+        pw = max(44, int(W * 0.40)) if wide else 0          # capsule column
+        lw = W - pw - 3
+        x0 = 2
+
+        # ---- total
+        tot_e = tot_u = 0.0
+        rows = []
+        for asset in derive.ASSETS:
+            bal, stale = app.total_balance(asset)
+            e, u = app.prices.value(asset, bal, "eur"), app.prices.value(asset, bal, "usd")
+            tot_e += e or 0
+            tot_u += u or 0
+            rows.append((asset, bal, stale, e))
+        y = r0 + 1
+        cv.put(y, x0, "TOTAL BALANCE", DIM)
+        cv.put(y, x0 + 15, "estimate" if app.prices.stamp else "prices loading…", look.DIM)
+        txt = f"€{tot_e:,.2f}"
+        if look.big_width(txt) <= lw:
+            look.big_text(cv, y + 2, x0, txt, look.WHITE)
+            y += 5
+        else:
+            cv.put(y + 2, x0, txt, look.WHITE)
+            y += 3
+        sub = f"≈ ${tot_u:,.2f}"
+        if app.prices.stamp:
+            sub += f"   ·   CoinGecko {time.strftime('%H:%M', time.localtime(app.prices.stamp))}"
+        cv.put(y, x0, sub, GREY)
+        if app.network == "test":
+            cv.put(y + 1, x0, "testnet coins have no value - shown at mainnet prices", look.DIM)
+        if not app.integrity_ok:
+            cv.put(y + 1, x0, "wallet data needs review - auto-forward is paused  ([G] settings)", YELLOW)
+
+        # ---- assets
+        y += 3
+        cv.put(y, x0, "ASSETS", DIM)
+        cv.hline(y, x0 + 8, x0 + lw - 1, look.FAINT)
+        y += 1
+        barw = max(0, min(18, lw - 66))
+        for asset, bal, stale, e in rows:
+            name, col = ASSET_INFO[asset]
+            cv.put(y, x0, "●", col)
+            cv.put(y, x0 + 2, f"{asset:<9}", WHITE if bal else GREY)
+            cv.put(y, x0 + 12, name[:18], look.DIM)
+            amt = balances.fmt_amount(asset, bal) + ("?" if stale else " ")
+            cv.put(y, x0 + 31, f"{amt:>18}", WHITE if bal else look.DIM)
+            cv.put(y, x0 + 51, f"{fiat(e) if bal else '':>12}", GREY)
+            if barw and tot_e:
+                n = int(round(barw * (e or 0) / tot_e))
+                cv.put(y, x0 + 65, "━" * n, look.RED)
+                cv.put(y, x0 + 65 + n, "━" * (barw - n), look.FAINT)
+            y += 1
+
+        # ---- activity
+        y += 1
+        cv.put(y, x0, "RECENT ACTIVITY", DIM)
+        cv.hline(y, x0 + 17, x0 + lw - 1, look.FAINT)
+        y += 1
+        live = app.store.live_plans()
+        for p in live[:2]:
+            cv.put(y, x0, "⇢", YELLOW)
+            cv.put(y, x0 + 2, f"{p.kind} {balances.fmt_amount(p.asset, p.outputs[0]['value'])} {p.asset} "
+                              f"→ {short(p.outputs[0]['address'], 8)}  ·  {p.state}", GREY)
+            y += 1
+        txs = sorted(app.store.txs, key=lambda t: t.time or 0, reverse=True)
+        room = r0 + h - y - 1
+        if not txs and not live:
+            n = len(app.store.addresses)
+            cv.put(y, x0, f"No transactions yet  ·  {n} address{'es' if n != 1 else ''} generated", GREY)
+            cv.put(y + 1, x0, "Press R for a fresh, never-used address.", look.DIM)
+        for t in txs[:max(0, room)]:
+            inbound = t.direction == "in"
+            cv.put(y, x0, "↓" if inbound else "↑", GREEN if inbound else look.RED)
+            cv.put(y, x0 + 2, time.strftime("%d %b %H:%M", time.localtime(t.time)) if t.time else "", look.DIM)
+            cv.put(y, x0 + 16, f"{('+' if inbound else '-')}{balances.fmt_amount(t.asset, t.amount)} {t.asset}",
+                   WHITE)
+            cv.put(y, x0 + 40, t.status, GREEN if t.status == "confirmed" else YELLOW)
+            if lw > 70:
+                cv.put(y, x0 + 52, short(t.txid, 8), look.DIM)
+            y += 1
+
+        # ---- capsule column
+        if wide:
+            px = W - pw - 1
+            cap_h = h - 5
+            grid = app.capsule.grid(pw, cap_h, app.aspect)
+            cv.grid(r0, px, grid)
+            cv.center(r0 + cap_h + 1, "Methylphenidat", look.WHITE, px, pw)
+            cv.center(r0 + cap_h + 2, "C14H19NO2  ·  233.31 g/mol", look.DIM, px, pw)
+            af = app.store.settings["autoforward"] and app.integrity_ok
+            lab = " auto-forward on " if af else " auto-forward off "
+            cx = px + (pw - len(lab)) // 2
+            cv.fill(r0 + cap_h + 3, cx, cx + len(lab), (24, 52, 34) if af else look.CHIP_BG)
+            cv.put(r0 + cap_h + 3, cx, lab, (120, 220, 150) if af else GREY)
+
+    def key(self, k):
+        app = self.app
+        k = k.lower() if isinstance(k, str) and len(k) == 1 else k
+        if k == "r":
+            app.goto(ReceivePick())
+        elif k == "a":
+            app.goto(AddressList())
+        elif k == "t":
+            from .ui_send import ActivityList
+            app.goto(ActivityList())
+        elif k == "s":
+            from .ui_send import SendFlow
+            SendFlow(app).start()
+        elif k == "g":
+            app.goto(Settings())
+        elif k == "u":
+            app.refresh_now()
+        elif k == "l":
+            app.lock()
+        elif k in ("q", "esc"):
+            app.quit()
+
+
+class Activity(Screen):
+    hint = "[Esc] back"
+
+    def draw(self, cv, r0, h):
+        cv.box(r0, 1, h, cv.w - 2, "ACTIVITY", DIM, RED)
+        txs = sorted(self.app.store.txs, key=lambda t: t.time or 0, reverse=True)
+        if not txs:
+            cv.put(r0 + 2, 4, "Nothing yet. Incoming payments appear here live (phase 2 monitor).", GREY)
+        for i, t in enumerate(txs[: h - 3]):
+            cv.put(r0 + 2 + i, 4, f"{t.direction:<4}{t.asset:<10}{balances.fmt_amount(t.asset, t.amount):>18}  "
+                                  f"{t.txid}  {t.status}", WHITE)
+
+    def key(self, k):
+        if k in ("esc", "enter"):
+            self.app.goto(Dashboard())
+
+
+# ---------------------------------------------------------------- receive
+def forward_validator(app, chain):
+    """Enter = default (None), 'none' = off (""), else a validated address that is not our own."""
+    def val(t):
+        t = t.strip()
+        if not t:
+            return True, None, ""
+        if t.lower() == "none":
+            return True, "", ""
+        ok, norm, msg = validate(chain, t, app.network, app.http)
+        if ok and app.store.find_address(norm):
+            return False, t, "that is one of this wallet's own receive addresses - forwarding there makes no sense"
+        return ok, norm, msg
+    return val
+
+
+class ReceivePick(Menu):
+    def __init__(self):
+        app = Screen.app
+        items = []
+        for a in derive.ASSETS:
+            d = app.store.settings["default_forward"].get(a)
+            items.append((f"{a:<10} {ASSET_INFO[a][0]}", lambda a=a: self.pick(a),
+                          f"forward → {short(d, 8)}" if d else ""))
+        super().__init__("RECEIVE - choose coin", items, lambda: app.goto(Dashboard()),
+                         info=["Each request gets a brand-new address that has never been used."])
+
+    def pick(self, asset):
+        app = self.app
+        chain = derive.chain_of(asset)
+        if app.store.restore_pending:
+            app.goto(Message("RESTORE SCAN NOT FINISHED", [
+                "New addresses are blocked until the restore scan has completed,",
+                "otherwise an address you used before could be handed out again.",
+                "Run Settings > Rescan used addresses."], Dashboard(), YELLOW))
+            return
+        tail = app.store.unused_tail(chain)
+        go = lambda: app.goto(Prompt("RECEIVE " + asset, "Label for this payment (optional, only stored locally):",
+                                     lambda label: self.forward(asset, label.strip()),
+                                     lambda: app.goto(ReceivePick())))
+        if tail >= GAP_LIMIT:
+            app.goto(Prompt("GAP WARNING", "Type YES to create another unused address anyway:",
+                            lambda v: go(), lambda: app.goto(ReceivePick()),
+                            validator=lambda t: (t.strip().upper() == "YES", t, "type YES or press Esc"),
+                            info=[f"You already have {tail} {chain} addresses in a row that never received anything.",
+                                  "Other wallets restoring your words stop looking after 20 unused addresses,",
+                                  "so funds sent to later addresses might not show up there (Methyl Wallet's own",
+                                  "restore scan has the same limit). Consider reusing a fresh one from [A]ddresses."]))
+        else:
+            go()
+
+    def forward(self, asset, label):
+        app = self.app
+        default = app.store.settings["default_forward"].get(asset)
+        app.goto(Prompt("RECEIVE " + asset, "Forward target for this address:",
+                        lambda v: self.create(asset, label, v), lambda: app.goto(ReceivePick()),
+                        validator=forward_validator(app, derive.chain_of(asset)),
+                        info=[f"Enter = use default ({short(default, 12) if default else 'none set'}),",
+                              "'none' = keep funds on this address, or paste another address."]))
+
+    def create(self, asset, label, fwd):
+        app = self.app
+        chain = derive.chain_of(asset)
+        idx = app.store.reserve_index(chain)                 # persisted before it is shown
+        k = derive.derive(app.seed, chain, idx, app.network == "test")
+        rec = AddressRec(asset=asset, chain=chain, index=idx, address=k.address, path=k.path,
+                         created=time.time(), label=label, forward_to=fwd)
+        app.store.add_address(rec)
+        app.goto(AddressDetail(rec, back=Dashboard))
+
+
+# ---------------------------------------------------------------- addresses
+class AddressList(Screen):
+    def __init__(self):
+        self.filter = None
+        self.sel = 0
+        self.hint = "[↑↓] select  [←→] filter coin  [Enter] details  [Esc] back"
+
+    def rows(self):
+        return sorted(self.app.store.addresses_for(self.filter), key=lambda a: a.created, reverse=True)
+
+    def draw(self, cv, r0, h):
+        app = self.app
+        cv.box(r0, 1, h, cv.w - 2, "ADDRESSES", DIM, RED)
+        x = 4
+        for t in ["ALL"] + derive.ASSETS:
+            on = (t == "ALL" and self.filter is None) or t == self.filter
+            cv.put(r0 + 1, x, f"[{t}]" if on else f" {t} ", RED if on else GREY)
+            x += len(t) + 3
+        cv.put(r0 + 3, 4, f"{'coin':<10}{'#':>4}  {'address':<46}{'balance':>18}  {'status':<10} label", DIM)
+        rows = self.rows()
+        self.sel = min(self.sel, max(0, len(rows) - 1))
+        if not rows:
+            cv.put(r0 + 5, 4, "No addresses yet - press Esc, then [R] to create one.", GREY)
+        top = max(0, self.sel - (h - 7))
+        for i, a in enumerate(rows[top: top + h - 6]):
+            y = r0 + 4 + i
+            on = top + i == self.sel
+            bal, stale = app.cached_balance(a)
+            foreign = a.address in app.foreign
+            status = "FOREIGN" if foreign else a.status
+            col = RED if foreign else {"fresh": GREY, "paid": GREEN, "forwarded": CYAN, "empty": DIM}.get(a.status, WHITE)
+            cv.put(y, 2, "▶" if on else " ", RED)
+            cv.put(y, 4, f"{a.asset:<10}{a.index:>4}  {short(a.address, 21):<46}"
+                         f"{balances.fmt_amount(a.asset, bal) + ('?' if stale else ' '):>18}  ", WHITE if on else GREY)
+            cv.put(y, 86, f"{status:<10}", col)
+            cv.put(y, 97, a.label[: max(0, cv.w - 100)], GREY)
+
+    def key(self, k):
+        tabs = [None] + derive.ASSETS
+        rows = self.rows()
+        if k == "up":
+            self.sel = max(0, self.sel - 1)
+        elif k == "down":
+            self.sel = min(len(rows) - 1, self.sel + 1)
+        elif k in ("left", "right"):
+            self.filter = tabs[(tabs.index(self.filter) + (1 if k == "right" else -1)) % len(tabs)]
+            self.sel = 0
+        elif k == "enter" and rows:
+            self.app.goto(AddressDetail(rows[self.sel], back=AddressList))
+        elif k == "esc":
+            self.app.goto(Dashboard())
+
+
+class AddressDetail(Screen):
+    def __init__(self, rec, back):
+        self.rec, self.back = rec, back
+        self.note = ""
+        self.hint = "[C] copy address  [F] forward target  [N] label  [S] send / sweep  [E] explorer link  [Esc] back"
+
+    def draw(self, cv, r0, h):
+        a, app = self.rec, self.app
+        foreign = a.address in app.foreign
+        cv.box(r0, 1, h, cv.w - 2, f"{a.asset} ADDRESS #{a.index}", DIM, RED)
+        name, col = ASSET_INFO[a.asset]
+        qx = cv.w - 4
+        if not foreign:
+            qr = qr_rows(a.address)
+            qx = cv.w - len(qr[0]) - 4
+            for i, row in enumerate(qr[: h - 2]):
+                cv.put(r0 + 1 + i, qx, row, WHITE)
+        y = r0 + 2
+        cv.put(y, 4, f"● {name}", col)
+        cv.put(y + 2, 4, "address", DIM)
+        cv.put(y + 3, 4, a.address, RED if foreign else YELLOW)
+        if foreign:
+            cv.put(y + 4, 4, "FOREIGN: this address is NOT derived from your seed. Never use it.", RED)
+        elif a.asset == "USDC-SOL":
+            cv.put(y + 4, 4, "(senders' wallets route USDC to this owner's token account automatically)", DIM)
+        bal, stale = app.cached_balance(a)
+        rows = [
+            ("status", a.status),
+            ("balance", f"{balances.fmt_amount(a.asset, bal)}{' (stale)' if stale else ''} {a.asset}"
+                        f"   ≈ {fiat(app.prices.value(a.asset, bal, 'eur'))}"
+                        f" / {fiat(app.prices.value(a.asset, bal, 'usd'), '$')}"),
+            ("received", f"{balances.fmt_amount(a.asset, a.received)} {a.asset}" if a.chain in ("BTC", "LTC") else "-"),
+            ("label", a.label or "-"),
+            ("forward to", self._fwd_text()),
+            ("path", a.path),
+            ("created", time.strftime("%Y-%m-%d %H:%M", time.localtime(a.created))),
+            ("network", "TESTNET" if app.network == "test" else "MAINNET"),
+        ]
+        for i, (k, v) in enumerate(rows):
+            cv.put(y + 6 + i, 4, f"{k:<12}", DIM)
+            cv.put(y + 6 + i, 17, str(v)[: max(10, qx - 20)], WHITE)
+        txs = [t for t in app.store.txs if t.address == a.address and t.asset == a.asset]
+        cv.put(y + 15, 4, "history", DIM)
+        if not txs:
+            cv.put(y + 16, 4, "never used" if a.status == "fresh" else "(full history arrives with the phase 2 monitor)", GREY)
+        for i, t in enumerate(txs[: max(0, h - 21)]):
+            cv.put(y + 16 + i, 4, f"{t.direction:<4}{balances.fmt_amount(t.asset, t.amount):>16} "
+                                  f"{short(t.txid, 10)} {t.status}", WHITE)
+        if self.note:
+            cv.put(r0 + h - 2, 4, self.note[: cv.w - 8], CYAN)
+
+    def _fwd_text(self):
+        a, s = self.rec, self.app.store
+        if a.forward_to == "":
+            return "OFF for this address"
+        if a.forward_to:
+            return a.forward_to + "  (this address only)"
+        d = s.settings["default_forward"].get(a.asset)
+        return (d + "  (default)") if d else "not set"
+
+    def key(self, k):
+        app, a = self.app, self.rec
+        k = k.lower() if isinstance(k, str) and len(k) == 1 else k
+        if a.address in app.foreign and k not in ("esc",):
+            self.note = "foreign address - actions disabled"
+            return
+        if k == "c":
+            self.note = "copied to clipboard" if app.copy(a.address) else "clipboard unavailable"
+        elif k == "e":
+            base = EXPLORERS[app.network][a.chain]
+            url = base.split("/tx/")[0] + "/address/" + a.address
+            if a.chain == "SOL" and app.network == "test":
+                url += "?cluster=devnet"
+            self.note = url + ("  (copied)" if app.copy(url) else "")
+        elif k == "n":
+            def ok(v):
+                app.store.update_address(a, label=v.strip())
+                app.goto(self)
+            app.goto(Prompt("LABEL", "New label:", ok, lambda: app.goto(self), initial=a.label))
+        elif k == "f":
+            def ok(v):
+                app.store.update_address(a, forward_to=v)
+                app.goto(self)
+            app.goto(Prompt("FORWARD TARGET", "Forward this address to:", ok, lambda: app.goto(self),
+                            validator=forward_validator(app, a.chain),
+                            info=["Enter = use the default from settings, 'none' = no forwarding."]))
+        elif k == "s":
+            from .ui_send import SendFlow
+            if a.chain in ("BTC", "LTC"):
+                SendFlow(app, a.asset, source=a).start()
+            else:
+                self.note = f"sending {a.asset} arrives in a later phase"
+        elif k == "esc":
+            app.goto(self.back())
+
+
+# ---------------------------------------------------------------- settings
+class Settings(Menu):
+    def __init__(self):
+        app = Screen.app
+        s = app.store.settings
+        items = [("Auto-forward", self.toggle_af,
+                  ("ON" if s["autoforward"] else "OFF") + ("" if app.integrity_ok else "  (disabled: review needed)"))]
+        for a in derive.ASSETS:
+            items.append((f"Default forward {a}", lambda a=a: self.set_fwd(a),
+                          s["default_forward"].get(a) or "not set"))
+        items += [
+            ("Fee cap", self.set_feecap, f"{s['fee_cap_pct']} % of amount"),
+            ("Auto-lock", self.set_autolock, f"{s['auto_lock_min']} min idle"),
+            ("Proxy (Tor)", self.set_proxy, s["proxy"] or "off"),
+            ("Network", self.switch_net, "TESTNET" if app.network == "test" else "MAINNET  (real money)"),
+            ("Rescan used addresses", lambda: app.goto(RestoreScan()), "find addresses this seed used before"),
+            ("Review wallet data", lambda: app.goto(IntegrityReview(sorted(app.foreign_recs(), key=lambda r: r.index),
+                                                                    app.store.seal is None)),
+             "seal OK" if app.integrity_ok else "NEEDS REVIEW"),
+            ("Change password", self.change_pw, ""),
+            ("Show recovery words", self.show_seed, ""),
+        ]
+        super().__init__("SETTINGS", items, lambda: app.goto(Dashboard()))
+
+    def _back(self):
+        self.app.goto(Settings())
+
+    def toggle_af(self):
+        app = self.app
+        if not app.integrity_ok:
+            app.goto(Message("AUTO-FORWARD", ["Review and approve the wallet data first (Settings > Review wallet data)."],
+                             Settings, YELLOW))
+            return
+        app.store.set_policy("autoforward", not app.store.settings["autoforward"])
+        self._back()
+
+    def set_fwd(self, asset):
+        app = self.app
+        chain = derive.chain_of(asset)
+        base = forward_validator(app, chain)
+
+        def val(t):
+            if t.strip().lower() in ("", "none"):
+                return True, None, ""
+            return base(t)
+
+        def ok(v):
+            app.store.set_policy("default_forward", {**app.store.settings["default_forward"], asset: v})
+            self._back()
+        app.goto(Prompt(f"DEFAULT FORWARD {asset}", f"Your personal {asset} address (empty/none = unset):", ok,
+                        self._back, validator=val, initial=app.store.settings["default_forward"].get(asset) or ""))
+
+    def set_feecap(self):
+        def val(t):
+            try:
+                v = float(t)
+                return 0.1 <= v <= 50, v, "between 0.1 and 50"
+            except ValueError:
+                return False, t, "a number, e.g. 10"
+        self.app.goto(Prompt("FEE CAP", "Refuse sends whose fee exceeds this % of the amount:",
+                             lambda v: (self.app.store.set_policy("fee_cap_pct", v), self._back()),
+                             self._back, validator=val))
+
+    def set_autolock(self):
+        def val(t):
+            return (t.isdigit() and 1 <= int(t) <= 240), int(t) if t.isdigit() else t, "1 - 240 minutes"
+
+        def ok(v):
+            self.app.store.settings["auto_lock_min"] = v
+            self.app.store.save()
+            self._back()
+        self.app.goto(Prompt("AUTO-LOCK", "Lock after how many idle minutes:", ok, self._back, validator=val))
+
+    def set_proxy(self):
+        def val(t):
+            t = t.strip()
+            if not t or t == "off":
+                return True, None, ""
+            return t.startswith(("socks5h://", "socks5://", "http://")), t, "e.g. socks5h://127.0.0.1:9050"
+
+        def ok(v):
+            app = self.app
+            app.store.settings["proxy"] = v
+            app.store.save()
+            app.reconnect()
+            self._back()
+        self.app.goto(Prompt("PROXY", "SOCKS5 proxy for all network traffic (Tor: socks5h://127.0.0.1:9050):", ok,
+                             self._back, validator=val,
+                             info=["Tor Browser running = port 9150, Tor service = 9050. 'off' disables.",
+                                   "Tor hides your IP from the APIs; it does not unlink addresses on-chain."]))
+
+    def switch_net(self):
+        app = self.app
+        if app.network == "main":
+            app.switch_network("test")
+            return
+        if not MAINNET_ENABLED:
+            app.goto(Message("MAINNET LOCKED", [
+                "Mainnet is switched off in this build on purpose.",
+                "It unlocks once these are proven on testnet:",
+                "  1. wipe data/test, restore from your paper words, same addresses + balances",
+                "  2. send BTC/LTC and receive it back",
+                "  3. auto-forward a test payment end to end",
+                "(Codex review agreed: no real money before recovery and spending work.)"], Settings, YELLOW))
+            return
+        app.goto(Prompt("SWITCH TO MAINNET", "Type MAINNET to confirm:", lambda v: app.switch_network("main"),
+                        self._back, validator=lambda t: (t == "MAINNET", t, "type MAINNET exactly"),
+                        info=["Mainnet uses REAL money. It has its own vault and address list."]))
+
+    def change_pw(self):
+        app = self.app
+        state = {}
+
+        def new_ok(v):
+            try:
+                vault.change_password(app.vault_path, state.pop("old"), v)
+                app.goto(Message("PASSWORD", ["Password changed."], Settings, GREEN))
+            except vault.VaultError as e:
+                app.goto(Message("PASSWORD", [str(e)], Settings, YELLOW))
+
+        def old_ok(v):
+            try:
+                vault.unlock(app.vault_path, v)
+            except vault.VaultError:
+                app.goto(Message("PASSWORD", ["Wrong password."], Settings, YELLOW))
+                return
+            state["old"] = v
+            app.goto(Prompt("CHANGE PASSWORD", "New password:", new_ok, self._back, mask=True,
+                            validator=lambda t: (len(t) >= vault.MIN_PASSWORD_LEN, t, "too short")))
+        app.goto(Prompt("CHANGE PASSWORD", "Current password:", old_ok, self._back, mask=True))
+
+    def show_seed(self):
+        app = self.app
+
+        def ok(v):
+            try:
+                words = vault.unlock(app.vault_path, v)
+            except vault.VaultError:
+                app.goto(Message("RECOVERY WORDS", ["Wrong password."], Settings, YELLOW))
+                return
+            sc = ShowSeed(words)
+            sc.key = lambda k: app.goto(Settings()) if k in ("enter", "esc") else None
+            sc.hint = "[Enter/Esc] hide"
+            app.goto(sc)
+        app.goto(Prompt("RECOVERY WORDS", "Password:", ok, self._back, mask=True,
+                        info=["Make sure nobody can see your screen."]))
+
+
+# =============================================================== app
+class App:
+    def __init__(self):
+        self.cfg = load_config()
+        self.network = self.cfg.get("network", "test")
+        if self.network == "main" and not MAINNET_ENABLED:
+            self.network = "test"
+        self.seed = None
+        self.running = True
+        self.screen = None
+        self.last_input = time.monotonic()
+        self.bal_cache = {}           # (asset, address) -> (units, wall_time)
+        self.bal_err = {}             # (asset, address) -> error text
+        self.refresh_status = "idle"
+        self.last_refresh = 0.0
+        self.gen = 0                  # bumps on lock / network switch: stale refresher results are dropped
+        self.integrity_ok = False
+        self.foreign = set()
+        self.engines = {}             # BTC / LTC chain engines (phase 2)
+        self.events = []              # new incoming payments waiting to be shown
+        self._wake = threading.Event()
+        self.store = None
+        self._open_network()                  # raises StoreLocked if another instance runs
+        self.capsule = look.CapsuleView()
+        self.win = None
+        Screen.app = self
+
+    # ------------------------------------------------------------ state
+    def _open_network(self):
+        if self.store:
+            self.store.close()
+        d = os.path.join(DATA, self.network)
+        self.vault_path = os.path.join(d, "vault.json")
+        self.store = Store(os.path.join(d, "wallet.json"), self.network)
+        self.reconnect()
+        self.bal_cache, self.bal_err = {}, {}
+
+    def reconnect(self):
+        from .chainmon import UTXO_CHAINS, Engine
+        with self.store.lock:
+            self.gen += 1                     # running refresh stops using the old (e.g. non-Tor) client
+            self.http = Http(self.store.settings.get("proxy"))
+            self.prices = Prices(self.http)
+            self.engines = {c: Engine(self, c) for c in UTXO_CHAINS}
+        self.refresh_now()
+
+    def switch_network(self, net):
+        with self.store.lock:                 # no refresher commit can be in flight while we close
+            self.lock(silent=True)
+        self.network = net
+        self.cfg["network"] = net
+        save_config(self.cfg)
+        self._open_network()
+        self.goto(Unlock() if vault.exists(self.vault_path) else Welcome())
+
+    def foreign_recs(self):
+        return [a for a in self.store.addresses if a.address in self.foreign]
+
+    def unlocked(self, words, restored=False):
+        self.seed = derive.seed_from_mnemonic(words)
+        self.last_input = time.monotonic()
+        self.gen += 1
+        sealed = self.store.attach_key(seal_key(self.seed, self.network))
+        # every stored address must re-derive from this seed at its recorded index
+        testnet = self.network == "test"
+        self.foreign = {a.address for a in self.store.addresses
+                        if a.asset not in derive.ASSETS or a.chain not in derive.CHAINS
+                        or derive.chain_of(a.asset) != a.chain
+                        or not isinstance(a.index, int) or a.index < 0
+                        or a.branch not in (0, 1) or (a.branch and a.chain not in ("BTC", "LTC"))
+                        or derive.derive(self.seed, a.chain, a.index, testnet, a.branch).address != a.address
+                        or derive.path_for(a.chain, a.index, testnet, a.branch) != a.path}
+        self.integrity_ok = sealed and not self.foreign
+        if restored:
+            with self.store.lock:
+                self.store.restore_pending = True
+                self.store.save()
+        if self.store.restore_pending:                # also resumes a scan interrupted by quitting
+            self.goto(RestoreScan())
+        elif not self.integrity_ok:
+            self.goto(IntegrityReview(sorted(self.foreign_recs(), key=lambda r: r.index),
+                                      self.store.seal is None))
+        else:
+            self.goto(Dashboard())
+        self.refresh_now()
+
+    def lock(self, silent=False):
+        with self.store.lock:
+            self.seed = None
+            self.gen += 1
+            self.store.detach_key()
+        if not silent:
+            self.goto(Unlock())
+
+    def quit(self):
+        self.running = False
+
+    def goto(self, screen):
+        self.screen = screen
+
+    # ------------------------------------------------------------ data
+    def cached_balance(self, rec):
+        """(units or None, stale flag)."""
+        v = self.bal_cache.get((rec.asset, rec.address))
+        if v is None:
+            return None, (rec.asset, rec.address) in self.bal_err
+        return v[0], time.time() - v[1] > STALE_SEC or (rec.asset, rec.address) in self.bal_err
+
+    def total_balance(self, asset):
+        tot, stale = 0, False
+        for rec in self.store.addresses_for(asset):
+            if rec.address in self.foreign:
+                continue
+            b, st = self.cached_balance(rec)
+            tot += b or 0
+            stale = stale or st or b is None
+        return tot, stale and bool(self.store.addresses_for(asset))
+
+    def refresh_now(self):
+        self._wake.set()
+
+    def _refresher(self):
+        while self.running:
+            gen, store, http, prices, network = self.gen, self.store, self.http, self.prices, self.network
+            if self.seed is not None:
+                self.refresh_status = "refreshing"
+                prices.refresh(force=True)
+                engines = dict(self.engines)
+                ok = errs = 0
+                for chain, eng in engines.items():
+                    if self.gen != gen or self.seed is None:
+                        break
+                    try:
+                        new = eng.sync(gen)
+                        if self.gen == gen:
+                            self.events.extend(new)
+                            eng.autoforward(gen)
+                        ok += 1
+                    except Exception as e:
+                        eng.error = str(e)[:100]
+                        errs += 1
+                recs = [r for r in store.addresses_for() if r.chain not in engines]
+                for rec in recs:
+                    if not self.running or self.gen != gen:
+                        break
+                    if rec.address in self.foreign:
+                        continue
+                    key = (rec.asset, rec.address)
+                    try:
+                        bal, received, hist = balances.balance(http, network, rec.asset, rec.address)
+                    except Exception as e:
+                        if self.gen == gen:
+                            self.bal_err[key] = str(e)[:80]
+                        errs += 1
+                        continue
+                    with store.lock:                         # check + commit atomically (N4)
+                        if self.gen != gen:                  # locked / switched meanwhile: drop result
+                            break
+                        ok += 1
+                        self.bal_cache[key] = (bal, time.time())
+                        self.bal_err.pop(key, None)
+                        changes = {}
+                        if received is not None and received != rec.received:
+                            changes["received"] = received
+                        if rec.status == "fresh" and (bal > 0 or hist):
+                            changes["status"] = "paid"
+                        if changes:
+                            store.update_address(rec, **changes)
+                if self.gen == gen:
+                    n = len([r for r in recs if r.address not in self.foreign]) + len(engines)
+                    self.refresh_status = f"{ok}/{n} ok" + (f", {errs} failed" if errs else "")
+                    if ok or not n:
+                        self.last_refresh = time.time()
+            self._wake.wait(REFRESH_SEC)
+            self._wake.clear()
+
+    # ------------------------------------------------------------ ui
+    @property
+    def aspect(self):
+        return self.win.aspect if self.win else 2.0
+
+    def copy(self, text):
+        from .gui import Window
+        return Window.copy(text)
+
+    def paste(self):
+        from .gui import Window
+        return Window.paste()
+
+    def status_text(self):
+        if self.seed is None:
+            return "", DIM
+        live = self.store.live_plans()
+        errs = [f"{c}: {e.error}" for c, e in self.engines.items() if e.error]
+        ago = int(time.time() - self.last_refresh) if self.last_refresh else None
+        st = ("synced " + (f"{ago}s ago" if ago < 120 else f"{ago // 60} min ago")) if ago is not None else "syncing…"
+        if live:
+            st = f"{len(live)} tx in flight  ·  " + st
+        if errs:
+            return errs[0][:60], YELLOW
+        stale = ago is None or ago > STALE_SEC
+        return st, (YELLOW if stale and self.store.addresses else DIM)
+
+    def redraw(self):
+        w, h = self.win.size() if self.win else (150, 44)
+        sensitive = getattr(self.screen, "sensitive", False)
+        if self.win:
+            self.win.set_protected(sensitive)       # BEFORE the secret is drawn
+        cv = Canvas(w, h)
+        look.header(self, cv)
+        self.screen.draw(cv, 2, h - 4)
+        st, col = self.status_text()
+        look.footer(self, cv, getattr(self.screen, "hint", ""), st, col)
+        if self.win:
+            self.win.draw(cv, cv.bgs)
+        return cv
+
+    def _start_screen(self):
+        self.goto(Unlock() if vault.exists(self.vault_path) else Welcome())
+
+    def run(self, intro=True, window=None):
+        from .gui import Window
+        self.win = window or Window()
+        if intro:
+            self.goto(look.IntroScreen(self, self._start_screen))
+        else:
+            self._start_screen()
+        threading.Thread(target=self._refresher, daemon=True).start()
+        try:
+            while self.running and not self.win.closed:
+                if self.events and self.seed is not None and type(self.screen).__name__ in (
+                        "Dashboard", "AddressList", "AddressDetail", "ActivityList"):
+                    from .ui_send import PaymentReport
+                    ev = self.events.pop(0)
+                    back = self.screen
+                    self.goto(PaymentReport(ev, back=lambda b=back: b, fresh=True))
+                self.redraw()
+                k = self.win.read_key(0.04)
+                if k == "quit":
+                    break
+                if k is None:
+                    idle = time.monotonic() - self.last_input
+                    if self.seed is not None and idle > self.store.settings["auto_lock_min"] * 60:
+                        self.lock()
+                    continue
+                self.last_input = time.monotonic()
+                self.screen.key(k)
+        finally:
+            self.running = False
+            self.store.close()
+            self.win.close()
+
+
+def main():
+    try:
+        app = App()
+    except StoreLocked as e:
+        print(f"{e}. Close the other window first.")
+        input("Press Enter to close...")
+        return
+    app.run(intro="--no-intro" not in sys.argv)
+
+
+if __name__ == "__main__":
+    main()

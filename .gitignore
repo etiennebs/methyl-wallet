@@ -1,0 +1,26 @@
+# --- wallet data: NEVER commit (encrypted seed, addresses, history) ---
+data/
+*.vault
+vault.json
+wallet.json
+*.bak
+*.tmp-*
+
+# --- python ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# --- build output ---
+build/
+dist/
+*.spec
+installer/Output/
+
+# --- editors / OS ---
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
