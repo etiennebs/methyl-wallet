@@ -45,6 +45,13 @@ MIN_USDC_FORWARD = 10_000                 # 0.01 USDC
 FEE_CAP_LAMPORTS = 10_000_000             # absolute cap per tx: 0.01 SOL
 
 
+MAX_TX_VERSION = 1
+
+
+class UnsupportedTx(Exception):
+    """The cluster has a transaction in a format newer than this wallet understands."""
+
+
 class SolRejected(TxError):
     """The RPC refused the transaction before broadcasting it (preflight)."""
 
@@ -128,9 +135,14 @@ class SolRpc:
         return self.call("getAccountInfo", [addr, {"encoding": "base64", "commitment": "confirmed"}])["value"]
 
     def token_balance(self, owner, mint):
+        """USDC in the owner's associated token account only: that is the account wallets send to,
+        the one this wallet watches, and the only one it can spend from. (Seen live: owners with
+        extra non-associated accounts would otherwise show a balance the wallet cannot move.)"""
+        want = ata(owner, mint)
         res = self.call("getTokenAccountsByOwner",
                         [owner, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
-        return sum(int(a["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"]) for a in res["value"])
+        return sum(int(a["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"]) for a in res["value"]
+                   if a["pubkey"] == want)
 
     def rent_min(self, size):
         return self.call("getMinimumBalanceForRentExemption", [size])
@@ -139,8 +151,16 @@ class SolRpc:
         return self.call("getSignaturesForAddress", [addr, {"limit": limit, "commitment": "confirmed"}])
 
     def tx(self, sig):
-        return self.call("getTransaction", [sig, {"encoding": "jsonParsed", "commitment": "confirmed",
-                                                  "maxSupportedTransactionVersion": 0}])
+        # v1 transactions are the majority on mainnet (seen live, Dec 2026); their jsonParsed shape
+        # (accountKeys + pre/post balances) is what _event reads. A newer version is reported as
+        # UnsupportedTx instead of aborting the sync.
+        try:
+            return self.call("getTransaction", [sig, {"encoding": "jsonParsed", "commitment": "confirmed",
+                                                      "maxSupportedTransactionVersion": MAX_TX_VERSION}])
+        except NetError as e:
+            if "-32015" in str(e) or "not supported by the requesting client" in str(e):
+                raise UnsupportedTx(sig) from None
+            raise
 
     def status(self, sig):
         return self.call("getSignatureStatuses", [[sig], {"searchTransactionHistory": True}])["value"][0]
@@ -203,12 +223,19 @@ class SolEngine:
         self._reconcile_plans(gen)
         own = {p.txid for p in self.store.plans if p.chain == "SOL"}
         new_in = []
+        failed, unsupported = [], []
         for rec in self.recs():
             if self.app.gen != gen:
                 return []
             target = rec.address if rec.asset == "SOL" else ata(rec.address, self.mint)
-            sigs = self.api.signatures(target)
-            bal = self.api.balance(rec.address) if rec.asset == "SOL" else self.api.token_balance(rec.address, self.mint)
+            try:                                  # one failing address must not stall the others
+                sigs = self.api.signatures(target)
+                bal = (self.api.balance(rec.address) if rec.asset == "SOL"
+                       else self.api.token_balance(rec.address, self.mint))
+            except NetError as e:
+                failed.append(rec.address)
+                self.app.bal_err[(rec.asset, rec.address)] = str(e)[:80]
+                continue
             known = {t.txid: t for t in self.store.txs if t.address == rec.address and t.asset == rec.asset}
             for s in sigs:
                 if s.get("err") is not None:
@@ -217,7 +244,15 @@ class SolEngine:
                 prev = known.get(s["signature"])
                 if prev and (prev.status == "confirmed" or not final):
                     continue
-                tx = self.api.tx(s["signature"])
+                try:
+                    tx = self.api.tx(s["signature"])
+                except UnsupportedTx:
+                    unsupported.append(s["signature"])
+                    continue
+                except NetError as e:
+                    failed.append(rec.address)
+                    self.app.bal_err[(rec.asset, rec.address)] = str(e)[:80]
+                    continue
                 if tx is None:
                     continue
                 ev = self._event(rec, tx, s, final, prev, own)
@@ -238,7 +273,8 @@ class SolEngine:
                 self.app.bal_err.pop((rec.asset, rec.address), None)
                 self._update_status(rec, bal)
         self.last_ok = time.time()
-        self.error = ""
+        self.error = (f"{len(failed)} address(es) could not be refreshed: {failed[0][:12]}…" if failed else
+                      f"{len(unsupported)} tx in a newer Solana format - update the wallet" if unsupported else "")
         return new_in
 
     def _event(self, rec, tx, sig, final, prev, own):
@@ -379,6 +415,13 @@ class SolEngine:
                    and (addresses is None or addr in addresses)
                    and not self._busy(addr, asset)
                    and not (a == "SOL" and self.tank() and addr == self.tank().address and addresses is None))
+
+    def max_single(self, asset, addresses=None):
+        """Largest amount one transaction can move (one source address per Solana tx)."""
+        tank = self.tank()
+        return max([v for (a, addr), v in self.balances.items() if a == asset
+                    and (addresses is None or addr in addresses) and not self._busy(addr, asset)
+                    and not (tank and addr == tank.address and addresses is None)] or [0])
 
     def _busy(self, addr, asset):
         return any(p.source == addr and p.meta.get("asset") == asset and p.state in ("draft",) + LIVE_PLAN_STATES

@@ -223,3 +223,23 @@ waits for the `finalized` head.
 - R23 "defer animation": the intro and molecule panel stay - they are
   separate modules, cost nothing at runtime when skipped, and are part of the
   product's identity. Agreed that they never gate a safety feature.
+
+## Live backtest findings (Dec 2026)
+
+Run against BTC testnet4, LTC testnet, Solana devnet + mainnet and Sepolia +
+Ethereum mainnet (`tests/live/`). Fixed:
+
+- **Solana v1 transactions**: `getTransaction` asked for version <= 0. On
+  mainnet 36 of the last 60 USDC transactions were v1, so most real incoming
+  payments would have failed to load and aborted the sync. Now version <= 1;
+  a newer version is skipped and reported instead of crashing.
+- **One failing address stalled a whole chain**: an explorer refusal for one
+  address (LTC "too many unspent outputs") aborted the sync of every address
+  on that chain. Failures are now per address.
+- **USDC-SOL balance** counted every token account of the owner, but the wallet
+  can only watch and spend its associated token account; the balance now
+  counts that account only.
+- **Rent changed on-chain** (devnet 329 600, mainnet 650 240 lamports for an
+  empty account); the engine reads rent live, so nothing was hard-coded.
+- **ETH MAX forward leftover**: the unused fee budget stays on the address by
+  design (R12); it no longer makes the address look unforwarded.

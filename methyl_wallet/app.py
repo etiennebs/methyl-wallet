@@ -3,7 +3,8 @@
 Phase 1: vault, receive, addresses, balances, settings, restore scan,
 integrity-sealed forward policy.
 Phase 2: BTC/LTC payment monitor + reports, send, auto-forward (chainmon.py, ui_send.py).
-Phase 3: SOL + USDC-SPL monitor, send, auto-forward, gas tank (solchain.py) - testnet, needs Codex review.
+Phase 3: SOL + USDC-SPL monitor, send, auto-forward, gas tank (solchain.py).
+Phase 4: ETH + USDC-ERC20 monitor, send, auto-forward, staged gas-tank top-ups (ethchain.py).
 """
 import json
 import os
@@ -836,7 +837,7 @@ class Settings(Menu):
             ("Glass look", self.cycle_glass, self._glass_label()),
             ("Proxy (Tor)", self.set_proxy, s["proxy"] or "off"),
             ("Network", self.switch_net, "TESTNET" if app.network == "test" else "MAINNET  (real money)"),
-            ("Gas tank (SOL)", self.gas_tank, "pays fees for USDC-SOL forwards"),
+            ("Gas tanks (SOL / ETH)", self.gas_tank, "pay network fees for USDC forwards"),
             ("Rescan used addresses", lambda: app.goto(RestoreScan()), "find addresses this seed used before"),
             ("Review wallet data", lambda: app.goto(IntegrityReview(sorted(app.foreign_recs(), key=lambda r: r.index),
                                                                     app.store.seal is None)),
@@ -879,17 +880,22 @@ class Settings(Menu):
         if not app.store.approved:
             app.goto(Message("GAS TANK", ["Review and approve the wallet data first."], Settings, YELLOW))
             return
-        from .solchain import ensure_tank
-        t = ensure_tank(app)
-        app.goto(Message("GAS TANK (SOL)", [
-            "This address pays network fees and token-account rent when USDC-SOL",
-            "is forwarded, so receive addresses never need SOL of their own.",
-            "Fund it with a little SOL (0.02 SOL covers hundreds of forwards):",
+        from . import ethchain, solchain
+        ts = solchain.ensure_tank(app)
+        te = ethchain.ensure_tank(app)
+        app.goto(Message("GAS TANKS", [
+            "Receive addresses that get USDC hold no SOL / ETH for fees. The gas tanks pay instead,",
+            "so auto-forwarding USDC works without you funding every address.",
             "",
-            "  " + t.address,
+            "SOL tank - pays fee + token-account rent inside the USDC transaction itself:",
+            "  " + ts.address,
+            "  fund with ~0.02 SOL (hundreds of forwards); daily budget 0.02 SOL",
             "",
-            "It is never forwarded itself and is skipped by 'send from all addresses'.",
-            "A daily budget (0.02 SOL) limits what auto-forwarding may spend from it."], Settings, CYAN))
+            "ETH tank - first sends the exact gas budget to the address, then the USDC moves:",
+            "  " + te.address,
+            "  fund with ~0.01 ETH; at most 0.002 ETH per top-up, 0.01 ETH per day (mainnet)",
+            "",
+            "Tanks are never forwarded and are skipped by 'send from all addresses'."], Settings, CYAN))
 
     GLASS_NAMES = {"off": "off (solid)", "frost": "frosted ice", "clear": "clear ice (more see-through)"}
 
@@ -960,7 +966,7 @@ class Settings(Menu):
                 "Mainnet is switched off in this build on purpose.",
                 "It unlocks once these are proven on testnet:",
                 "  1. wipe data/test, restore from your paper words, same addresses + balances",
-                "  2. send BTC/LTC/SOL/USDC-SOL and receive it back",
+                "  2. send every coin and receive it back",
                 "  3. auto-forward a test payment end to end",
                 "(Codex review agreed: no real money before recovery and spending work.)"], Settings, YELLOW))
             return
@@ -1046,6 +1052,7 @@ class App:
 
     def reconnect(self):
         from .chainmon import UTXO_CHAINS, Engine
+        from .ethchain import EthEngine
         from .solchain import SolEngine
         with self.store.lock:
             self.gen += 1                     # running refresh stops using the old (e.g. non-Tor) client
@@ -1053,6 +1060,7 @@ class App:
             self.prices = Prices(self.http)
             self.engines = {c: Engine(self, c) for c in UTXO_CHAINS}
             self.engines["SOL"] = SolEngine(self)
+            self.engines["ETH"] = EthEngine(self)
         self.refresh_now()
 
     def switch_network(self, net):

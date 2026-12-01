@@ -115,7 +115,8 @@ def default_settings():
         "default_forward": {a: None for a in ASSETS},
         "min_conf": {"BTC": 1, "LTC": 2, "ETH": 12, "SOL": 1},
         "fee_cap_pct": 10.0,
-        "fee_cap_abs": {"BTC": 50_000, "LTC": 2_000_000},   # absolute per-tx fee cap, base units
+        "fee_cap_abs": {"BTC": 50_000, "LTC": 2_000_000,     # absolute per-tx fee cap, base units
+                        "ETH": 3_000_000_000_000_000, "SOL": 10_000_000},
         "proxy": None,                     # e.g. "socks5h://127.0.0.1:9050" for Tor
         "auto_lock_min": 10,
     }
@@ -156,6 +157,7 @@ class Store:
         self.plans: list[PlanRec] = []
         self.seal = None
         self.restore_pending = False   # True from "restore" until the restore scan finished
+        self.cursors = {}              # chain scan positions (ETH: last scanned block), not sealed
         self._key = None               # sealing key - only while the data is approved
         self._pending_key = None       # unlocked, but data not approved yet: never re-seal
         self._lockfile = None
@@ -194,7 +196,9 @@ class Store:
         with open(self.path, encoding="utf-8") as f:
             doc = json.load(f)
         s = default_settings()
-        s.update(doc.get("settings", {}))
+        stored = doc.get("settings", {})
+        for k, v in stored.items():               # nested defaults (e.g. a new chain's fee cap) survive
+            s[k] = {**s[k], **v} if isinstance(s.get(k), dict) and isinstance(v, dict) else v
         self.settings = s
         recs = []
         for a in doc.get("addresses", []):
@@ -216,6 +220,7 @@ class Store:
             if pl.state == "draft":
                 pl.state, pl.error = "failed", "abandoned before the user confirmed it"
         self.restore_pending = bool(doc.get("restore_pending", False))
+        self.cursors = dict(doc.get("cursors", {}))
         self.seal = doc.get("seal")
 
     def save(self):
@@ -232,6 +237,7 @@ class Store:
                 "plans": [asdict(x) for x in self.plans],
                 "next_change": self.next_change,
                 "restore_pending": self.restore_pending,
+                "cursors": self.cursors,
                 "seal": self.seal,
             }
             atomic_write(self.path, json.dumps(doc, indent=2))
@@ -325,8 +331,10 @@ class Store:
     # ---------------------------------------------------------- plans
     @staticmethod
     def _reservations(plan: "PlanRec") -> set:
-        """UTXO chains reserve outpoints; account chains (SOL) reserve (address, asset)."""
-        return {(i["txid"], i["vout"]) if "txid" in i else ("account", i["address"], plan.asset)
+        """UTXO chains reserve outpoints. SOL reserves (address, asset). ETH reserves the address
+        itself: ETH and USDC sends from one address share its nonce, so only one may be in flight."""
+        return {(i["txid"], i["vout"]) if "txid" in i else
+                ("account", i["address"], plan.asset if plan.chain == "SOL" else "nonce")
                 for i in plan.inputs}
 
     def reserved_outpoints(self, chain: str) -> set:

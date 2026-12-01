@@ -84,20 +84,26 @@ class Engine:
         self._reconcile_plans(gen)               # first, so address statuses see final plan states
         own_plan_txids = {p.txid for p in self.store.plans if p.chain == self.chain}
         new_in = []
+        failed = []
         for rec in self.recs():
             if self.app.gen != gen:
                 return []
             known = {t.txid for t in self.store.txs if t.address == rec.address and t.status == "confirmed"
                      and self.confirmations(t.block) >= REORG_DEPTH}
-            txs, cursor = self.api.address_txs(rec.address, stop_txids=frozenset(known))
-            if cursor is None and rec.address in self.cursors:        # finish an earlier partial history
-                more, cursor = self.api.address_txs(rec.address, after=self.cursors[rec.address])
-                txs = txs + more
+            try:                                  # one failing address must not stall the others
+                txs, cursor = self.api.address_txs(rec.address, stop_txids=frozenset(known))
+                if cursor is None and rec.address in self.cursors:    # finish an earlier partial history
+                    more, cursor = self.api.address_txs(rec.address, after=self.cursors[rec.address])
+                    txs = txs + more
+                utxos = self.api.utxos(rec.address)
+            except NetError as e:
+                failed.append(rec.address)
+                self.app.bal_err[(rec.asset, rec.address)] = str(e)[:80]
+                continue
             if cursor:
                 self.cursors[rec.address] = cursor
             else:
                 self.cursors.pop(rec.address, None)
-            utxos = self.api.utxos(rec.address)
             with self.store.lock:
                 if self.app.gen != gen:
                     return []
@@ -113,7 +119,7 @@ class Engine:
                 self._update_status(rec)
         self._check_reorgs(gen)
         self.last_ok = time.time()
-        self.error = ""
+        self.error = f"{len(failed)} address(es) could not be refreshed: {failed[0][:12]}…" if failed else ""
         return new_in
 
     def _event(self, rec, tx, own_plan_txids):
