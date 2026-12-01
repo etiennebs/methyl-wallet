@@ -35,6 +35,7 @@ class Canvas:
         self.ch = [[" "] * w for _ in range(h)]
         self.fg = [[None] * w for _ in range(h)]
         self.bgs = []                      # (row, col0, col1, rgb) background fills (window UI)
+        self.overlays = []                 # callables(surface, window): pixel drawing after the grid
 
     def fill(self, r, c0, c1, rgb):
         if 0 <= r < self.h:

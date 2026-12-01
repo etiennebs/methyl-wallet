@@ -22,6 +22,8 @@ DIM = (82, 80, 92)
 FAINT = (44, 40, 48)
 CHIP_BG = (30, 27, 33)
 YELLOW = (246, 204, 70)
+BG = (13, 11, 15)
+CHROME_COLS = 9          # = gui.CHROME_COLS: room for the window's own minimise / close buttons
 
 # 3x3 block digits (half blocks give round, compact numerals)
 DIGITS = {
@@ -100,9 +102,11 @@ class CapsuleView:
 
 # ------------------------------------------------------------------ intro
 class IntroScreen:
-    """Beads stream into the open halves, the capsule closes and turns, the wordmark fades in."""
-    hint = "[any key] skip"
+    """Beads stream into the open halves, the capsule closes and turns, the wordmark fades in.
+    Full window: no header, no footer - only the capsule and the wordmark."""
+    hint = ""
     sensitive = False
+    fullscreen = True
 
     def __init__(self, app, on_done):
         self.app, self.on_done = app, on_done
@@ -127,7 +131,7 @@ class IntroScreen:
         logo_h = 9 if h >= 26 else 0
         ph = h - logo_h
         z = pa.ease(max(0, f - self.F) / 60) if f >= self.F else 0.0
-        scr = pa.Screen(cv.w, ph, aspect=aspect, fit=(6.6 - 2.2 * z, 9.8 - 3.4 * z))
+        scr = pa.Screen(cv.w, ph, aspect=aspect, fit=(6.6 - 1.2 * z, 9.8 - 2.0 * z))
         if f < self.F:                                       # assembly (story played backwards)
             i = self.F - 1 - f
             sh = [(*hh.world(self.seps[i], self.angs[i], self.R0), hh.M) for hh in (self.red, self.white)]
@@ -144,19 +148,66 @@ class IntroScreen:
         if logo_h and f >= self.F:
             k = f - self.F - 12
             fade = max(0.0, min(1.0, k / 40))
-            rows = wordmark_rows("METHYL WALLET")
-            w = len(rows[0])
-            split = len(wordmark_rows("METHYL")[0]) + 1
-            c0 = max(0, (cv.w - w) // 2)
-            y = r0 + ph
-            for i, row in enumerate(rows):
-                cv.put(y + i, c0, row[:split], mix((13, 11, 15), RED, fade))
-                cv.put(y + i, c0 + split, row[split:], mix((13, 11, 15), WHITE, fade))
-            sub = "Methylphenidat  ·  C14H19NO2  ·  private multi-chain wallet"
-            cv.put(y + 6, max(0, (cv.w - len(sub)) // 2), sub, mix((13, 11, 15), GREY, max(0, (k - 20) / 40)))
+            if getattr(self.app, "win", None) is not None:
+                cv.overlays.append(wordmark_overlay(r0 + ph + 1, fade))
+            else:                                            # no window (tests / terminal): block letters
+                rows = wordmark_rows("METHYL WALLET")
+                split = len(wordmark_rows("METHYL")[0]) + 1
+                c0 = max(0, (cv.w - len(rows[0])) // 2)
+                for i, row in enumerate(rows):
+                    cv.put(r0 + ph + i, c0, row[:split], mix(BG, RED, fade))
+                    cv.put(r0 + ph + i, c0 + split, row[split:], mix(BG, WHITE, fade))
 
     def key(self, k):
         self.on_done()
+
+
+def _tracked(font, text, rgb, tracking):
+    """Text surface with extra letter spacing (tracking in px)."""
+    import pygame
+    glyphs = [font.render(ch, True, rgb) for ch in text]
+    w = sum(g.get_width() for g in glyphs) + tracking * (len(glyphs) - 1)
+    out = pygame.Surface((max(1, w), font.get_height()), pygame.SRCALPHA)
+    x = 0
+    for g in glyphs:
+        out.blit(g, (x, 0))
+        x += g.get_width() + tracking
+    return out
+
+
+def wordmark_overlay(row, fade):
+    """METHYL (red) WALLET (white) in a wide display face, rising + fading in, with a soft red glow
+    and a thin red-to-white capsule rule underneath. Drawn in pixels after the character grid."""
+    def draw(surf, win):
+        import pygame
+        W = surf.get_width()
+        px = max(26, min(78, W // 15))
+        font = win.display_font(px)
+        tr = max(3, px // 4)
+        left = _tracked(font, "METHYL", RED, tr)
+        right = _tracked(font, "WALLET", WHITE, tr)
+        gap = px // 2
+        total = left.get_width() + gap + right.get_width()
+        y = win.cell_rect(row, 0).y + int((1 - fade) * px * 0.35)
+        x = (W - total) // 2
+        a = int(255 * fade)
+        try:                                                   # glow behind the red word
+            glow = pygame.transform.gaussian_blur(left, max(2, px // 7))
+            glow.set_alpha(int(150 * fade))
+            surf.blit(glow, (x, y))
+        except Exception:
+            pass
+        left.set_alpha(a)
+        right.set_alpha(a)
+        surf.blit(left, (x, y))
+        surf.blit(right, (x + left.get_width() + gap, y))
+        ry = y + font.get_height() + px // 5                   # the rule grows from the centre
+        half = int(total * 0.5 * fade)
+        cx = W // 2
+        if half > 0:
+            pygame.draw.line(surf, mix(BG, RED, fade), (cx - half, ry), (cx, ry), 2)
+            pygame.draw.line(surf, mix(BG, WHITE, fade), (cx, ry), (cx + half, ry), 2)
+    return draw
 
 
 # ------------------------------------------------------------------ chrome
@@ -169,7 +220,7 @@ def header(app, cv):
     cv.put(0, 21, "WALLET", WHITE)
     if w >= 90:
         cv.put(0, 29, "·  Methylphenidat", DIM)
-    x = w - 2
+    x = w - 2 - (CHROME_COLS if getattr(app, "win", None) is not None else 0)
     clock = time.strftime("%H:%M")
     x -= len(clock)
     cv.put(0, x, clock, GREY)

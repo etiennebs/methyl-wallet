@@ -1,32 +1,145 @@
 """Methyl Wallet's own window: draws the character grid with pygame.
 
-* resizable - the grid (cols x rows) follows the window size
+* borderless: no OS title bar. The app's own top bar is the drag handle and
+  carries minimise + close (no maximise). Moving and resizing are done by the
+  app itself, so animations keep running while the window moves (Windows
+  freezes a program's loop while the OS drags a framed window).
+* bottom-right corner drag resizes; the grid (cols x rows) follows the size
 * Ctrl + / Ctrl - / Ctrl 0 zoom the font
+* glass: optional frosted look - on Windows the desktop behind the window is
+  blurred (DWM acrylic) and the dark background becomes see-through; on other
+  systems the window just becomes slightly translucent
 * screenshot protection: while a sensitive screen is shown, Windows'
   SetWindowDisplayAffinity(WDA_MONITOR) makes this window appear black in
   screenshots, screen recordings and screen sharing
+* confetti: tiny capsules burst when a payment arrives
 * same key names as the terminal backend ('up', 'enter', 'esc', 'ctrl-v', chars)
 """
 import ctypes
 import os
+import random
 import time
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame  # noqa: E402
 
 BG = (13, 11, 15)
+GLASS_BG = (0, 0, 0)             # fully see-through in glass mode (alpha 0)
 MARGIN = (14, 8)                 # px left/right, top/bottom around the character grid
 # characters drawn as shapes (seamless blocks, connected lines, rounded corners)
 SHAPES = set("█▀▄▌▐━─│╭╮╰╯")
 WDA_NONE, WDA_MONITOR = 0x0, 0x1
 FONT_CANDIDATES = ["cascadiamono", "cascadiacode", "consolas", "lucidaconsole", "couriernew"]
+DISPLAY_FONTS = ["bahnschrift", "segoeuisemibold", "segoeui", "helveticaneue", "dejavusans", "arial"]
+CHROME_COLS = 9                  # columns the app leaves free at the top right for the window buttons
+GRIP = 18                        # px: bottom-right resize zone
+MIN_SIZE = (800, 460)
+GLASS_LEVELS = {"off": None, "frost": 0xB0, "clear": 0x70}   # tint alpha of the acrylic layer
+
+RED = (226, 36, 52)
+WHITE = (242, 240, 234)
+
+
+# ------------------------------------------------------------------ Windows glass (DWM)
+def _win_glass(hwnd, tint_alpha):
+    """Acrylic blur behind a borderless window. Returns True if Windows accepted it."""
+    from ctypes import wintypes
+
+    class ACCENT(ctypes.Structure):
+        _fields_ = [("AccentState", ctypes.c_int), ("AccentFlags", ctypes.c_int),
+                    ("GradientColor", ctypes.c_uint), ("AnimationId", ctypes.c_int)]
+
+    class WCAD(ctypes.Structure):
+        _fields_ = [("Attribute", ctypes.c_int), ("Data", ctypes.POINTER(ACCENT)), ("SizeOfData", ctypes.c_size_t)]
+
+    class MARGINS(ctypes.Structure):
+        _fields_ = [("l", ctypes.c_int), ("r", ctypes.c_int), ("t", ctypes.c_int), ("b", ctypes.c_int)]
+
+    user32 = ctypes.windll.user32
+    fn = user32.SetWindowCompositionAttribute
+    fn.argtypes = [wintypes.HWND, ctypes.POINTER(WCAD)]
+    on = tint_alpha is not None
+    # AABBGGRR tint over the blur: the wallet's near-black, at the chosen strength
+    tint = ((tint_alpha or 0) << 24) | (BG[2] << 16) | (BG[1] << 8) | BG[0]
+    ok = False
+    for state in ((4, 3) if on else (0,)):          # 4 = acrylic (Win10 1803+), 3 = plain blur
+        acc = ACCENT(state, 2 if on else 0, tint, 0)
+        data = WCAD(19, ctypes.pointer(acc), ctypes.sizeof(acc))   # 19 = WCA_ACCENT_POLICY
+        if fn(hwnd, ctypes.byref(data)):
+            ok = True
+            break
+    try:
+        m = MARGINS(-1, -1, -1, -1) if on else MARGINS(0, 0, 0, 0)
+        ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(m))
+    except Exception:
+        pass
+    return ok and on
+
+
+# ------------------------------------------------------------------ confetti
+class Confetti:
+    """Small red/white capsules: burst up, tumble down, fade out."""
+    LIFE = 2.8
+
+    def __init__(self):
+        self.parts = []
+        self.sprites = {}
+
+    def _sprite(self, size):
+        s = self.sprites.get(size)
+        if s is None:
+            w, h = size * 2, size
+            s = pygame.Surface((w, h), pygame.SRCALPHA)
+            r = h // 2
+            pygame.draw.rect(s, RED, (0, 0, w // 2 + 1, h), border_top_left_radius=r, border_bottom_left_radius=r)
+            pygame.draw.rect(s, WHITE, (w // 2, 0, w - w // 2, h), border_top_right_radius=r,
+                             border_bottom_right_radius=r)
+            pygame.draw.line(s, (255, 255, 255), (max(1, r // 2), max(1, h // 4)), (w // 2 - 1, max(1, h // 4)))
+            self.sprites[size] = s
+        return s
+
+    def burst(self, w, h, n=70):
+        now = time.time()
+        for _ in range(n):
+            x = w * random.uniform(0.25, 0.75)
+            self.parts.append({
+                "x": x, "y": h * random.uniform(0.25, 0.45),
+                "vx": random.uniform(-260, 260), "vy": random.uniform(-620, -220),
+                "a": random.uniform(0, 360), "spin": random.uniform(-540, 540),
+                "size": random.choice((6, 7, 8, 9, 10, 12)), "t0": now + random.uniform(0, 0.25),
+            })
+
+    @property
+    def active(self):
+        return bool(self.parts)
+
+    def draw(self, surf, now=None):
+        now = time.time() if now is None else now
+        alive = []
+        for p in self.parts:
+            age = now - p["t0"]
+            if age < 0:
+                alive.append(p)
+                continue
+            if age > self.LIFE:
+                continue
+            alive.append(p)
+            x = p["x"] + p["vx"] * age * (1 - 0.25 * age / self.LIFE)
+            y = p["y"] + p["vy"] * age + 0.5 * 900 * age * age
+            a = p["a"] + p["spin"] * age
+            spr = pygame.transform.rotozoom(self._sprite(p["size"]), a, 1.0)
+            fade = 1.0 if age < self.LIFE * 0.55 else max(0.0, 1 - (age - self.LIFE * 0.55) / (self.LIFE * 0.45))
+            spr.set_alpha(int(255 * fade))
+            surf.blit(spr, spr.get_rect(center=(int(x), int(y))))
+        self.parts = alive
 
 
 class Window:
-    def __init__(self, title="Methyl Wallet", size=None, font_px=None, headless=False):
+    def __init__(self, title="Methyl Wallet", size=None, font_px=None, headless=False, glass="off"):
         if headless:
             os.environ["SDL_VIDEODRIVER"] = "dummy"
         os.environ.setdefault("SDL_VIDEO_CENTERED", "1")
+        os.environ.setdefault("SDL_MOUSE_AUTO_CAPTURE", "1")       # drags keep working outside the window
         pygame.init()
         pygame.key.set_repeat(350, 35)
         self.headless = headless
@@ -34,16 +147,33 @@ class Window:
             size = self.default_size()
         if font_px is None:
             font_px = max(13, min(18, round(size[0] / 80)))
-        flags = 0 if headless else pygame.RESIZABLE
+        flags = 0 if headless else (pygame.RESIZABLE | pygame.NOFRAME)
         self.surface = pygame.display.set_mode(size, flags)
         pygame.display.set_caption(title)
+        try:
+            import warnings
+            with warnings.catch_warnings():         # still the supported way to reach the display window
+                warnings.simplefilter("ignore", DeprecationWarning)
+                self.win = pygame.Window.from_display_module()
+            self.win.minimum_size = MIN_SIZE
+        except Exception:
+            self.win = None
         self._set_icon()
         self.font_path = next((p for p in (pygame.font.match_font(n) for n in FONT_CANDIDATES) if p), None)
+        self.display_font_path = next((p for p in (pygame.font.match_font(n, bold=True) for n in DISPLAY_FONTS)
+                                       if p), None)
+        self._display_fonts = {}
         self.font_px = font_px
         self._load_font()
         self.protected = False
         self.pending = []
         self.closed = False
+        self.drag = None             # ("move" | "size", mouse_desktop_start, window_pos_or_size_start)
+        self.hover = None            # "min" | "close" | None
+        self.confetti = Confetti()
+        self.glass = "off"
+        self.glass_native = False
+        self.set_glass(glass)
 
     @staticmethod
     def default_size():
@@ -66,6 +196,15 @@ class Window:
         self.cell_h = self.font.get_linesize()
         self.glyphs = {}
 
+    def display_font(self, px):
+        f = self._display_fonts.get(px)
+        if f is None:
+            f = pygame.font.Font(self.display_font_path, px)
+            if self.display_font_path is None:
+                f.set_bold(True)
+            self._display_fonts[px] = f
+        return f
+
     @property
     def aspect(self):
         return self.cell_h / self.cell_w
@@ -73,6 +212,10 @@ class Window:
     def size(self):
         w, h = self.surface.get_size()
         return max(40, (w - 2 * MARGIN[0]) // self.cell_w), max(16, (h - 2 * MARGIN[1]) // self.cell_h)
+
+    def cell_rect(self, r, c, rows=1, cols=1):
+        return pygame.Rect(MARGIN[0] + c * self.cell_w, MARGIN[1] + r * self.cell_h, cols * self.cell_w,
+                           rows * self.cell_h)
 
     def _glyph(self, ch, rgb):
         key = (ch, rgb)
@@ -85,10 +228,12 @@ class Window:
         return g
 
     # ------------------------------------------------------------ drawing
-    def draw(self, canvas, bgs=None):
-        """canvas: methyl_wallet.term.Canvas. bgs: optional list of (row, col0, col1, rgb) fills."""
+    def draw(self, canvas, bgs=None, chrome=True):
+        """canvas: methyl_wallet.term.Canvas. bgs: optional list of (row, col0, col1, rgb) fills.
+        chrome: draw the minimise / close buttons and the resize grip."""
+        self.surface = pygame.display.get_surface() or self.surface
         s = self.surface
-        s.fill(BG)
+        s.fill(GLASS_BG if self.glass_native else BG)
         cw, chh = self.cell_w, self.cell_h
         ox, oy = MARGIN
         if bgs:
@@ -108,8 +253,148 @@ class Window:
                 else:
                     jobs.append((self._glyph(ch, row_fg[c] or default), (ox + c * cw, y)))
         s.blits(jobs, doreturn=False)
+        for fn in getattr(canvas, "overlays", ()):
+            fn(s, self)
+        self.chrome_visible = chrome
+        if chrome:
+            self._draw_chrome(s)
+        if self.confetti.active:
+            self.confetti.draw(s)
+        if self.glass_native:
+            self._glass_alpha(s)
         if not self.headless:
             pygame.display.flip()
+
+    def _glass_alpha(self, s):
+        """Windows reads the 4th byte of each pixel as (premultiplied) alpha. Background stays 0
+        (see-through to the blur); colours get alpha from their brightness, so text is solid
+        and dark panels are a light frosted tint."""
+        try:
+            import numpy as np
+            px = pygame.surfarray.pixels2d(s)
+            v = px.view(np.uint32) if px.dtype != np.uint32 else px
+            r = (v >> 16) & 0xFF
+            g = (v >> 8) & 0xFF
+            b = v & 0xFF
+            a = np.minimum(255, np.maximum(np.maximum(r, g), b) * 3).astype(np.uint32)
+            v[...] = (v & 0x00FFFFFF) | (a << 24)
+            del px, v
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ window chrome
+    def _buttons(self):
+        w = self.surface.get_width()
+        bw, bh = 46, MARGIN[1] + self.cell_h + 4
+        close = pygame.Rect(w - bw, 0, bw, bh)
+        mini = pygame.Rect(w - 2 * bw, 0, bw, bh)
+        return mini, close
+
+    def title_zone(self):
+        return pygame.Rect(0, 0, self.surface.get_width(), MARGIN[1] + 2 * self.cell_h)
+
+    def _draw_chrome(self, s):
+        mini, close = self._buttons()
+        for name, r in (("min", mini), ("close", close)):
+            if self.hover == name:
+                pygame.draw.rect(s, (196, 43, 28) if name == "close" else (52, 48, 58), r)
+            col = (235, 235, 235) if self.hover == name else (150, 148, 158)
+            cx, cy = r.center
+            if name == "min":
+                pygame.draw.line(s, col, (cx - 6, cy), (cx + 5, cy), 1)
+            else:
+                pygame.draw.aaline(s, col, (cx - 5, cy - 5), (cx + 5, cy + 5))
+                pygame.draw.aaline(s, col, (cx - 5, cy + 5), (cx + 5, cy - 5))
+        w, h = s.get_size()                       # resize grip: three dots, bottom right
+        for i in range(3):
+            for j in range(i + 1):
+                pygame.draw.rect(s, (70, 66, 78), (w - 5 - 4 * (2 - j), h - 5 - 4 * (i - j), 2, 2))
+
+    def _mouse_desktop(self):
+        try:
+            return pygame.mouse.get_pos(desktop=True)
+        except TypeError:                          # older pygame: window-relative is the best we have
+            x, y = pygame.mouse.get_pos()
+            wx, wy = self.win.position if self.win else (0, 0)
+            return x + wx, y + wy
+
+    def minimize(self):
+        if self.win:
+            self.win.minimize()
+        else:
+            pygame.display.iconify()
+
+    def _pointer(self, ev):
+        """Mouse: buttons, drag-to-move from the top bar, corner resize. Returns a key or None."""
+        if self.headless:
+            return None
+        if ev.type == pygame.MOUSEMOTION:
+            if not self.drag:
+                mini, close = self._buttons()
+                self.hover = "min" if mini.collidepoint(ev.pos) else "close" if close.collidepoint(ev.pos) else None
+            self._follow_drag()
+            return None
+        if ev.type == pygame.WINDOWLEAVE:
+            self.hover = None
+            return None
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+            mini, close = self._buttons()
+            w, h = self.surface.get_size()
+            if close.collidepoint(ev.pos) or mini.collidepoint(ev.pos):
+                self.drag = ("button", "close" if close.collidepoint(ev.pos) else "min", None)
+            elif ev.pos[0] >= w - GRIP and ev.pos[1] >= h - GRIP and self.win:
+                self.drag = ("size", self._mouse_desktop(), self.win.size)
+            elif self.title_zone().collidepoint(ev.pos) and self.win:
+                self.drag = ("move", self._mouse_desktop(), self.win.position)
+            return None
+        if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+            d, self.drag = self.drag, None
+            if d and d[0] == "button":
+                mini, close = self._buttons()
+                if d[1] == "close" and close.collidepoint(ev.pos):
+                    self.closed = True
+                    return "quit"
+                if d[1] == "min" and mini.collidepoint(ev.pos):
+                    self.hover = None
+                    self.minimize()
+            return None
+        return None
+
+    def _follow_drag(self):
+        if not self.drag or self.drag[0] not in ("move", "size") or not self.win:
+            return
+        kind, m0, start = self.drag
+        mx, my = self._mouse_desktop()
+        dx, dy = mx - m0[0], my - m0[1]
+        if kind == "move":
+            self.win.position = (start[0] + dx, start[1] + dy)
+        else:
+            nw, nh = max(MIN_SIZE[0], start[0] + dx), max(MIN_SIZE[1], start[1] + dy)
+            if (nw, nh) != tuple(self.win.size):
+                self.win.size = (nw, nh)
+                self.surface = pygame.display.get_surface() or self.surface
+
+    # ------------------------------------------------------------ glass
+    def set_glass(self, level):
+        """'off' | 'frost' | 'clear'. Returns True if the native blur is active."""
+        level = level if level in GLASS_LEVELS else "off"
+        self.glass = level
+        self.glass_native = False
+        if self.headless:
+            return False
+        tint = GLASS_LEVELS[level]
+        if os.name == "nt":
+            try:
+                hwnd = pygame.display.get_wm_info()["window"]
+                self.glass_native = _win_glass(hwnd, tint)
+            except Exception:
+                self.glass_native = False
+        if not self.glass_native and self.win is not None:
+            try:                                     # no compositor blur here: plain translucency
+                self.win.opacity = 1.0 if tint is None else (0.92 if level == "frost" else 0.82)
+            except Exception:
+                pass
+        return self.glass_native
 
     def _shape(self, ch, rgb, x, y):
         s, cw, chh = self.surface, self.cell_w, self.cell_h
@@ -144,6 +429,10 @@ class Window:
     def screenshot(self, path):
         pygame.image.save(self.surface, path)
 
+    def burst(self):
+        w, h = self.surface.get_size()
+        self.confetti.burst(w, h)
+
     # ------------------------------------------------------------ protection
     def set_protected(self, on: bool):
         if on == self.protected or self.headless or os.name != "nt":
@@ -166,6 +455,7 @@ class Window:
                 k = self._map(ev)
                 if k is not None:
                     self.pending.append(k)
+            self._follow_drag()                  # smooth move even between motion events
             if self.pending:
                 return self.pending.pop(0)
             if time.time() >= end:
@@ -176,6 +466,8 @@ class Window:
         if ev.type == pygame.QUIT:
             self.closed = True
             return "quit"
+        if ev.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.WINDOWLEAVE):
+            return self._pointer(ev)
         if ev.type != pygame.KEYDOWN:
             return None
         ctrl = ev.mod & pygame.KMOD_CTRL
@@ -251,3 +543,4 @@ class Window:
         pygame.draw.rect(icon, (225, 30, 45), (2, 9, 15, 14), border_top_left_radius=7, border_bottom_left_radius=7)
         pygame.draw.rect(icon, (240, 240, 232), (16, 9, 14, 14), border_top_right_radius=7, border_bottom_right_radius=7)
         pygame.display.set_icon(icon)
+

@@ -833,6 +833,7 @@ class Settings(Menu):
         items += [
             ("Fee cap", self.set_feecap, f"{s['fee_cap_pct']} % of amount"),
             ("Auto-lock", self.set_autolock, f"{s['auto_lock_min']} min idle"),
+            ("Glass look", self.cycle_glass, self._glass_label()),
             ("Proxy (Tor)", self.set_proxy, s["proxy"] or "off"),
             ("Network", self.switch_net, "TESTNET" if app.network == "test" else "MAINNET  (real money)"),
             ("Gas tank (SOL)", self.gas_tank, "pays fees for USDC-SOL forwards"),
@@ -889,6 +890,26 @@ class Settings(Menu):
             "",
             "It is never forwarded itself and is skipped by 'send from all addresses'.",
             "A daily budget (0.02 SOL) limits what auto-forwarding may spend from it."], Settings, CYAN))
+
+    GLASS_NAMES = {"off": "off (solid)", "frost": "frosted ice", "clear": "clear ice (more see-through)"}
+
+    def _glass_label(self):
+        app = self.app
+        lvl = app.cfg.get("glass", "off")
+        txt = self.GLASS_NAMES.get(lvl, lvl)
+        if lvl != "off" and app.win is not None and not app.win.headless and not app.win.glass_native:
+            txt += "  (no blur on this system: translucent only)"
+        return txt
+
+    def cycle_glass(self):
+        app = self.app
+        order = ["off", "frost", "clear"]
+        lvl = order[(order.index(app.cfg.get("glass", "off")) + 1) % 3] if app.cfg.get("glass") in order else "frost"
+        app.cfg["glass"] = lvl
+        save_config(app.cfg)
+        if app.win is not None:
+            app.win.set_glass(lvl)
+        self.app.goto(Settings())
 
     def set_feecap(self):
         def val(t):
@@ -1200,12 +1221,16 @@ class App:
         if self.win:
             self.win.set_protected(sensitive)       # BEFORE the secret is drawn
         cv = Canvas(w, h)
-        look.header(self, cv)
-        self.screen.draw(cv, 2, h - 4)
-        st, col = self.status_text()
-        look.footer(self, cv, getattr(self.screen, "hint", ""), st, col)
+        full = getattr(self.screen, "fullscreen", False)
+        if full:
+            self.screen.draw(cv, 0, h)
+        else:
+            look.header(self, cv)
+            self.screen.draw(cv, 2, h - 4)
+            st, col = self.status_text()
+            look.footer(self, cv, getattr(self.screen, "hint", ""), st, col)
         if self.win:
-            self.win.draw(cv, cv.bgs)
+            self.win.draw(cv, cv.bgs, chrome=not full)
         return cv
 
     def _start_screen(self):
@@ -1213,7 +1238,7 @@ class App:
 
     def run(self, intro=True, window=None):
         from .gui import Window
-        self.win = window or Window()
+        self.win = window or Window(glass=self.cfg.get("glass", "off"))
         if intro:
             self.goto(look.IntroScreen(self, self._start_screen))
         else:
@@ -1227,6 +1252,8 @@ class App:
                     ev = self.events.pop(0)
                     back = self.screen
                     self.goto(PaymentReport(ev, back=lambda b=back: b, fresh=True))
+                    if ev.direction == "in":
+                        self.win.burst()                    # capsule confetti
                 self.redraw()
                 k = self.win.read_key(0.04)
                 if k == "quit":
