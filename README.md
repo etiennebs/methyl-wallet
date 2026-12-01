@@ -78,7 +78,7 @@ recovery words are on screen.</sub>
 | **Auto-forward** | Confirmed payments are swept to your target, with fee caps and safety gates |
 | **Monitor** | Payments pop up live; reorgs and dropped transactions are detected |
 | **Restore** | 12/24 words; a restore scan finds every address the seed used before |
-| **Privacy** | Fresh addresses, no address reuse, local data only, optional Tor (SOCKS5) |
+| **Privacy** | Fresh addresses, no address reuse, local data only, optional Tor (SOCKS5). **Planned:** Lightning Network mixer with 4-layer payment splitting and pooling through mixing with other users |
 | **Window** | Resizable, `Ctrl +/-` zoom, screenshot protection on secret screens |
 
 ### Chain support
@@ -202,6 +202,7 @@ foreach ($t in "derive","vault","store","validate","restore","misc","utxo","engi
 - [x] Phase 2 - BTC/LTC monitor, payment reports, send, auto-forward
 - [ ] Phase 3 - Solana + USDC send and auto-forward
 - [ ] Phase 4 - Ethereum + USDC send and auto-forward (gas tank)
+- [ ] **Planned** - Lightning Network mixer integration: 4-layer payment splitting and pooling through mixing with other users
 - [ ] Mainnet - after restore, send and forward are proven on testnet
 
 ## License
