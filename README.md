@@ -79,6 +79,11 @@ recovery words are on screen.</sub>
 | **Monitor** | Payments pop up live; reorgs and dropped transactions are detected |
 | **Restore** | 12/24 words; a restore scan finds every address the seed used before |
 | **Privacy** | Fresh addresses, no address reuse, local data only, optional Tor (SOCKS5). **Planned:** Lightning Network mixer with 4-layer payment splitting and pooling through mixing with other users |
+| **Address book** | Named destinations, sealed against tampering; `Tab` picks them when sending or setting forward targets |
+| **Payment requests** | Amount + note in the QR: BIP21 (BTC/LTC), EIP-681 (ETH/USDC), Solana Pay (SOL/USDC) |
+| **Notifications** | Windows toast when money arrives or a forward completes, also when minimised; optional pill-rattle sound |
+| **Tax export** | CSV of all transactions with the EUR value at the time (Activity → `E`) |
+| **Updates** | Notice when a new release exists; the installed version updates itself (checksum-verified) |
 | **Window** | Resizable, `Ctrl +/-` zoom, screenshot protection on secret screens |
 
 ### Chain support
@@ -107,7 +112,7 @@ Both are on the [latest release](https://github.com/etiennebs/methyl-wallet/rele
 together with `SHA256SUMS.txt`. Check your download:
 
 ```powershell
-Get-FileHash .\MethylWallet-Setup-0.4.0.exe -Algorithm SHA256
+Get-FileHash .\MethylWallet-Setup-0.5.0.exe -Algorithm SHA256
 ```
 
 Your wallet data lives in `%APPDATA%\Methyl Wallet` and is kept when you

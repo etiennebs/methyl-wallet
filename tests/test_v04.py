@@ -34,7 +34,7 @@ def test_settings_arrows_change_values_in_place(app):
     st.key("right")
     assert app.cfg["glass"] == "frost" and app.screen.sel == st.sel
     app.screen.key("right")
-    assert app.cfg["glass"] == "clear"
+    assert app.cfg["glass"] == "off"                  # only opaque <-> frosted
     app.screen.key("left")
     assert app.cfg["glass"] == "frost"
     s2 = app.screen
@@ -54,10 +54,13 @@ def test_look_picker_on_first_start(app):
     done = []
     app._start_screen = A.App._start_screen.__get__(app)
     app.goto(A.LookPicker(lambda: done.append(1)))
-    app.screen.key("left")
+    assert [o[0] for o in A.LookPicker.OPTIONS] == ["off", "frost"]      # no clear ice
+    assert app.screen.sel == 0                                           # opens on opaque
+    app.screen.key("right")
     app.redraw()
     app.screen.key("enter")
-    assert done and app.cfg["glass"] == "off"
+    assert done and app.cfg["glass"] == "frost"
+    assert app.win.set_glass("clear") is False and app.win.glass == "frost"   # old setting -> frosted
 
 
 def test_secret_toggles_capsule_theme(app):

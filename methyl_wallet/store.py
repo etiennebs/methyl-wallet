@@ -159,6 +159,7 @@ class Store:
         self.restore_pending = False   # True from "restore" until the restore scan finished
         self.cursors = {}              # chain scan positions (ETH: last scanned block), not sealed
         self.milestones = {}           # testnet checklist proofs, e.g. {"restore": timestamp}
+        self.contacts = []             # address book: {"name", "chain", "address", "created"} (sealed)
         self._key = None               # sealing key - only while the data is approved
         self._pending_key = None       # unlocked, but data not approved yet: never re-seal
         self._lockfile = None
@@ -223,6 +224,7 @@ class Store:
         self.restore_pending = bool(doc.get("restore_pending", False))
         self.cursors = dict(doc.get("cursors", {}))
         self.milestones = dict(doc.get("milestones", {}))
+        self.contacts = list(doc.get("contacts", []))
         self.seal = doc.get("seal")
 
     def save(self):
@@ -241,6 +243,7 @@ class Store:
                 "restore_pending": self.restore_pending,
                 "cursors": self.cursors,
                 "milestones": self.milestones,
+                "contacts": self.contacts,
                 "seal": self.seal,
             }
             atomic_write(self.path, json.dumps(doc, indent=2))
@@ -259,6 +262,8 @@ class Store:
             "plans": sorted([x.id, x.state, x.kind, x.txid, hashlib.sha256(x.raw_hex.encode()).hexdigest(),
                              [[o["address"], o["value"]] for o in x.outputs]] for x in self.plans),
         }
+        if self.contacts:          # address book: a swapped saved address breaks the seal (absent when empty,
+            content["contacts"] = sorted([c["chain"], c["address"], c["name"]] for c in self.contacts)  # old seals stay valid)
         return json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
 
     def _compute_seal(self) -> str:
@@ -300,6 +305,33 @@ class Store:
     @property
     def approved(self):
         return self._key is not None
+
+    def add_contact(self, name, chain, address):
+        with self.lock:
+            if not self.unlocked:
+                raise PermissionError("wallet is locked")
+            name = name.strip()[:40]
+            if any(c["chain"] == chain and c["address"] == address for c in self.contacts):
+                raise ValueError("this address is already in the address book")
+            if any(c["name"].lower() == name.lower() and c["chain"] == chain for c in self.contacts):
+                raise ValueError("a contact with this name already exists for this chain")
+            self.contacts.append({"name": name, "chain": chain, "address": address, "created": time.time()})
+            self.save()
+
+    def remove_contact(self, chain, address):
+        with self.lock:
+            if not self.unlocked:
+                raise PermissionError("wallet is locked")
+            self.contacts = [c for c in self.contacts if not (c["chain"] == chain and c["address"] == address)]
+            self.save()
+
+    def contacts_for(self, chain):
+        with self.lock:
+            return sorted((c for c in self.contacts if c["chain"] == chain), key=lambda c: c["name"].lower())
+
+    def contact_name(self, address):
+        with self.lock:
+            return next((c["name"] for c in self.contacts if c["address"].lower() == (address or "").lower()), None)
 
     def set_policy(self, key, value):
         """Change a policy setting (forward targets, autoforward, ...). Only while unlocked."""

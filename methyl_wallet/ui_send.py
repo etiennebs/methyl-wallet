@@ -1,9 +1,11 @@
 """Payment report, activity list, send flow (BTC / LTC / SOL / USDC-SOL)."""
+import os
 import threading
 import time
 
 from . import balances, derive
-from .app import (ASSET_INFO, Dashboard, Menu, Message, Prompt, Screen, fiat, forward_validator, short)
+from .app import (ASSET_INFO, Dashboard, Menu, Message, Prompt, Screen, contact_picks, fiat, forward_validator,
+                  short)
 from .chainmon import UTXO_CHAINS, explorer_tx
 from .store import from_units, to_units
 from .term import CYAN, DIM, GREEN, GREY, RED, WHITE, YELLOW
@@ -88,10 +90,30 @@ class ActivityList(Screen):
     def __init__(self):
         self.sel = 0
         self.note = ""
-        self.hint = "[↑↓] select  [Enter] full report  [X] abandon a stuck send  [Esc] back"
+        self.hint = "[↑↓] select  [Enter] full report  [E] export CSV  [X] abandon a stuck send  [Esc] back"
+        self.exporting = False
 
     def rows(self):
         return sorted(self.app.store.txs, key=lambda t: t.time or 0, reverse=True)
+
+    def _export(self):
+        """All transactions -> Documents\\methyl-wallet-...csv, EUR value at the time (background thread)."""
+        from . import export
+        app = self.app
+        store, network, http = app.store, app.network, app.http
+        data_dir = os.path.dirname(store.path)
+        self.exporting = True
+        self.note = "exporting…"
+
+        def work():
+            try:
+                path, n = export.export(store, network, http, data_dir,
+                                        progress=lambda i, n: setattr(self, "note", f"exporting… {i}/{n} (looking up EUR prices)"))
+                self.note = f"exported {n} transaction(s) → {path}"
+            except Exception as e:
+                self.note = f"export failed: {e}"
+            self.exporting = False
+        threading.Thread(target=work, daemon=True).start()
 
     def draw(self, cv, r0, h):
         app = self.app
@@ -133,6 +155,8 @@ class ActivityList(Screen):
             self.sel = min(len(rows) - 1, self.sel + 1)
         elif k == "enter" and rows:
             self.app.goto(PaymentReport(rows[self.sel], back=ActivityList))
+        elif k in ("e", "E") and not self.exporting:
+            self._export()
         elif k in ("x", "X"):
             stuck = [p for p in self.app.store.live_plans() if p.state in ("blocked", "signed")]
             if not stuck:
@@ -188,15 +212,17 @@ class SendFlow:
         if self.asset not in SENDABLE:
             app.goto(Message("SEND", [f"Sending {self.asset} arrives in a later phase."], Dashboard()))
             return
-        base = forward_validator(app, self.asset)
+        chain = derive.chain_of(self.asset)               # USDC-ETH / USDC-SOL validate as ETH / SOL
+        base = forward_validator(app, chain)
 
         def val(t):
-            if not t.strip():
+            if not t.strip() or t.strip().lower() == "none":
                 return False, t, "enter a destination address"
             return base(t)
         frm = f"from {short(self.source.address, 12)} only" if self.source else "from all your addresses"
         app.goto(Prompt(f"SEND {self.asset}", "Destination address:", self.got_dest, lambda: app.goto(Dashboard()),
-                        validator=val, info=[frm + f" - spendable {balances.fmt_amount(self.asset, self.avail())} {self.asset}"]))
+                        validator=val, picks=contact_picks(app, chain),
+                        info=[frm + f" - spendable {balances.fmt_amount(self.asset, self.avail())} {self.asset}"]))
 
     def avail(self):
         if derive.chain_of(self.asset) in ACCOUNT_CHAINS:      # one source address per transaction
@@ -264,7 +290,8 @@ class SendReview(Screen):
             ("network", "TESTNET (test coins)" if app.network == "test" else "MAINNET - REAL MONEY"),
             ("send", f"{balances.fmt_amount(a, send)} {a}   ≈ {fiat(app.prices.value(a, send, 'eur'))}"
                      f" / {fiat(app.prices.value(a, send, 'usd'), '$')}"),
-            ("to", p.outputs[0]["address"]),
+            ("to", p.outputs[0]["address"] + (f"   ({app.store.contact_name(p.outputs[0]['address'])})"
+                                               if app.store.contact_name(p.outputs[0]["address"]) else "")),
             ("fee", self._fee_text(p, send)),
             ("from", f"{len(p.inputs)} coin(s) on " + ", ".join(sorted({short(i['address'], 8) for i in p.inputs}))),
         ]
@@ -327,7 +354,7 @@ class SendReview(Screen):
 
 
 class SendResult(Screen):
-    hint = "[Enter] back to dashboard"
+    hint = "[Enter] back to dashboard   [B] save destination to address book"
 
     def __init__(self, plan):
         self.plan, self.done = plan, False
@@ -355,8 +382,13 @@ class SendResult(Screen):
             cv.put(r0 + 9, 4, p.error[: cv.w - 8], GREY)
 
     def key(self, k):
-        if self.done and k in ("enter", "esc"):
-            self.app.goto(Dashboard())
+        app = self.app
+        dest = self.plan.outputs[0]["address"]
+        if self.done and isinstance(k, str) and k.lower() == "b" and not app.store.contact_name(dest):
+            from .app import add_contact_flow
+            add_contact_flow(app, lambda: app.goto(Dashboard()), chain=self.plan.chain, address=dest)
+        elif self.done and k in ("enter", "esc"):
+            app.goto(Dashboard())
 
 
 __all__ = ["PaymentReport", "ActivityList", "SendFlow"]

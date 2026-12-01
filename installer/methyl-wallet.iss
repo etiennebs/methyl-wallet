@@ -7,7 +7,7 @@
 
 #define AppName "Methyl Wallet"
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.5.0"
 #endif
 
 [Setup]
@@ -50,6 +50,19 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\Methyl Wallet.exe"; Tasks: de
 
 [Run]
 Filename: "{app}\Methyl Wallet.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; in-app update: the wallet starts the installer with /SILENT /RELAUNCH and quits; reopen it afterwards
+Filename: "{app}\Methyl Wallet.exe"; Flags: nowait runasoriginaluser; Check: IsRelaunch
+
+[Code]
+function IsRelaunch: Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 1 to ParamCount do
+    if CompareText(ParamStr(i), '/RELAUNCH') = 0 then
+      Result := True;
+end;
 
 [Messages]
 english.FinishedLabel=Methyl Wallet is installed.%n%nYour wallet data will be stored in %APPDATA%\Methyl Wallet and is kept if you uninstall. Back up your 24 recovery words on paper.

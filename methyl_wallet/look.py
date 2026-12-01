@@ -31,7 +31,7 @@ DIGITS = {
     "3": ["▀▀█", " ▀█", "▀▀▀"], "4": ["█ █", "▀▀█", "  ▀"], "5": ["█▀▀", "▀▀█", "▀▀▀"],
     "6": ["█▀▀", "█▀█", "▀▀▀"], "7": ["▀▀█", "  █", "  ▀"], "8": ["█▀█", "█▀█", "▀▀▀"],
     "9": ["█▀█", "▀▀█", "▀▀▀"], ".": [" ", " ", "▄"], ",": [" ", " ", "▄"],
-    "€": [" ▄▀▀", "▀█▀ ", " ▀▀▀"], "$": ["▄█▀", "▀█▄", "▀█▀"], "-": ["   ", "▀▀▀", "   "], " ": [" ", " ", " "],
+    "€": ["▄▀▀", "█▀ ", "▀▀▀"], "$": ["▄█▀", "▀█▄", "▀█▀"], "-": ["   ", "▀▀▀", "   "], " ": [" ", " ", " "],
 }
 
 # 5-row wordmark font
@@ -49,33 +49,13 @@ FONT5 = {
 
 
 def big_text(cv, r, c, text, fg):
-    """Block digits. In the window, currency signs are drawn with a real font at the same
-    height (a 3x3 block euro is hard to read)."""
     x = c
-    pixel = getattr(cv, "pixel", False)
     for ch in text:
         g = DIGITS.get(ch, DIGITS[" "])
-        if pixel and ch in "€$":
-            cv.overlays.append(_currency_overlay(ch, r, x, len(g[0]), fg))
-        else:
-            for i, row in enumerate(g):
-                cv.put(r + i, x, row, fg)
+        for i, row in enumerate(g):
+            cv.put(r + i, x, row, fg)
         x += len(g[0]) + 1
     return x - c
-
-
-def _currency_overlay(ch, row, col, cols, fg):
-    def draw(surf, win):
-        import pygame
-        box = win.cell_rect(row, col, rows=3, cols=cols)
-        font = win.display_font(max(10, int(box.h * 1.18)))
-        g = font.render(ch, True, fg)
-        bb = g.get_bounding_rect()                      # ink only: fit the glyph to the 3 rows
-        ink = g.subsurface(bb)
-        scale = min(box.h / max(1, bb.h), box.w / max(1, bb.w))
-        ink = pygame.transform.smoothscale(ink, (max(1, int(bb.w * scale)), max(1, int(bb.h * scale))))
-        surf.blit(ink, (box.right - ink.get_width(), box.bottom - ink.get_height()))
-    return draw
 
 
 def big_width(text):
@@ -105,6 +85,8 @@ class CapsuleView:
         self.white = pa.Half(1.0, 1, 2, "MPH")
         self.fps = fps
         self.theme = "classic"               # "classic" (red/white) or "blue" (secret)
+        self.mode = "capsule"                # "capsule" or "molecule" (Settings > Dashboard panel)
+        self._mol = None
         self._cache = None
         self._key = None
         self._want = None
@@ -112,11 +94,27 @@ class CapsuleView:
         self._lock = __import__("threading").Lock()
 
     def _render(self, key, t, orient=None):
-        w, h, aspect = key
+        w, h, aspect = key[:3]
+        if self.mode == "molecule" and orient is None:
+            if self._mol is None:
+                self._build_molecule()
+                return [[None] * w for _ in range(h)]
+            return self._mol.render(w, h, 0.6 * t)
         scr = pa.Screen(w, h, aspect=aspect, fit=(4.4, 6.0))
         R = orient if orient is not None else pa.orient(-0.32, 0.55 * t, math.radians(23.5), 1.1 * t)
         g = scr.grid([(*hh.world(0, 0, R), hh.M) for hh in (self.red, self.white)])
         return recolor(g, self.theme)
+
+    def _build_molecule(self):
+        if getattr(self, "_building", False):
+            return
+        self._building = True
+
+        def work():
+            from .molecule import MoleculeModel
+            self._mol = MoleculeModel()
+        import threading
+        threading.Thread(target=work, daemon=True, name="molecule").start()
 
     def _loop(self):
         while True:
@@ -133,7 +131,7 @@ class CapsuleView:
             time.sleep(max(0.004, 1.0 / self.fps - (time.time() - t0)))
 
     def grid(self, w, h, aspect, t=None, orient=None):
-        key = (w, h, round(aspect, 2))
+        key = (w, h, round(aspect, 2), self.mode)
         if orient is not None or t is not None:          # explicit pose: render synchronously
             return self._render(key, time.time() if t is None else t, orient)
         with self._lock:
@@ -144,6 +142,9 @@ class CapsuleView:
             self._thread = threading.Thread(target=self._loop, daemon=True, name="capsule")
             self._thread.start()
         if cached is None or ckey != key:                # first frame / resized: render now
+            if self.mode == "molecule" and self._mol is None:
+                self._build_molecule()                   # ~2 s of geometry relaxation: never on the UI thread
+                return cached if cached is not None else [[None] * w for _ in range(h)]
             cached = self._render(key, time.time())
             with self._lock:
                 self._cache, self._key = cached, key

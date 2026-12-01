@@ -10,7 +10,7 @@ for pkg in ("bip_utils", "coincurve", "eth_account", "eth_hash", "eth_keys", "et
     binaries += b
     hiddenimports += h
 hiddenimports += collect_submodules("eth_hash.backends")
-datas += [("assets/icon_32.png", "assets")]
+datas += [("assets/icon_32.png", "assets"), ("assets/icon.ico", "assets")]
 
 a = Analysis(
     ["run_wallet.py"],

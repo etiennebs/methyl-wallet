@@ -37,10 +37,9 @@ GRIP = 18                        # px: bottom-right resize zone
 MIN_SIZE = (800, 460)
 # level -> (DWM accent state, tint ABGR alpha, tint rgb, fallback window opacity)
 #   frost: acrylic blur under a milky, light tint - like frosted ice, the desktop is only a soft glow
-#   clear: plain blur, almost no tint - the desktop stays visible, only blurred
+#   (0.5: "clear ice" was removed - opaque or frosted only; old "clear" settings become "frost")
 GLASS_LEVELS = {"off": None,
-                "frost": (4, 0xC8, (46, 44, 54), 0.94),
-                "clear": (3, 0x28, (13, 11, 15), 0.80)}
+                "frost": (4, 0xC8, (46, 44, 54), 0.94)}
 
 RED = (226, 36, 52)
 WHITE = (242, 240, 234)
@@ -301,8 +300,7 @@ class Window:
             r = (v >> 16) & 0xFF
             g = (v >> 8) & 0xFF
             b = v & 0xFF
-            k = 3 if self.glass == "frost" else 2          # clear ice: lighter panels, more see-through
-            a = np.minimum(255, np.maximum(np.maximum(r, g), b) * k).astype(np.uint32)
+            a = np.minimum(255, np.maximum(np.maximum(r, g), b) * 3).astype(np.uint32)
             v[...] = (v & 0x00FFFFFF) | (a << 24)
             del px, v
         except Exception:
@@ -403,6 +401,7 @@ class Window:
     # ------------------------------------------------------------ glass
     def set_glass(self, level):
         """'off' | 'frost' | 'clear'. Returns True if the native blur is active."""
+        level = "frost" if level == "clear" else level           # removed level -> frosted
         level = level if level in GLASS_LEVELS else "off"
         self.glass = level
         self.glass_native = False

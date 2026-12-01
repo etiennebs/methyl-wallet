@@ -15,11 +15,11 @@ import time
 
 import segno
 
-from . import balances, derive, recovery, term, vault
+from . import balances, derive, payreq, recovery, sound, term, vault
 from . import look
 from .net import EXPLORERS, Http
 from .prices import SOURCE as PRICE_SOURCE, Prices
-from .store import GAP_LIMIT, AddressRec, Store, StoreLocked, seal_key
+from .store import GAP_LIMIT, AddressRec, Store, StoreLocked, seal_key, to_units
 from .term import (BLUE, CYAN, DIM, GREEN, GREY, RED, WHITE, YELLOW, Canvas)
 from .validate import validate
 
@@ -146,13 +146,14 @@ class Prompt(Screen):
     A message starting with 'WARN:' needs a second Enter to accept."""
 
     def __init__(self, title, label, on_ok, on_cancel=None, mask=False, validator=None,
-                 info=(), initial=""):
+                 info=(), initial="", picks=None):
         self.title, self.label, self.on_ok, self.on_cancel = title, label, on_ok, on_cancel
         self.mask, self.validator, self.info = mask, validator, list(info)
         self.text = initial
         self.err = ""
         self.warned_for = None
-        self.hint = "[Enter] ok   [Esc] back   [Ctrl+V] paste"
+        self.picks = picks or []          # [(name, address)] from the address book: [Tab] opens them
+        self.hint = "[Enter] ok   [Esc] back   [Ctrl+V] paste" + ("   [Tab] address book" if self.picks else "")
 
     def draw(self, cv, r0, h):
         w = min(cv.w - 4, 100)
@@ -168,8 +169,23 @@ class Prompt(Screen):
         cv.put(y + 1, c0 + 3, "> " + shown + ("█" if int(time.time() * 2) % 2 else " "), CYAN)
         if self.err:
             cv.put(y + 3, c0 + 3, self.err[: w - 6], YELLOW)
+        name = Screen.app.store.contact_name(self.text.strip()) if self.text.strip() and Screen.app.store else None
+        if name and not self.err:
+            cv.put(y + 3, c0 + 3, f"address book: {name}", GREEN)
+
+    def _pick(self):
+        app = Screen.app
+
+        def use(addr):
+            self.text, self.err, self.warned_for = addr, "", None
+            app.goto(self)
+        items = [(n, lambda a=a: use(a), short(a, 10)) for n, a in self.picks]
+        app.goto(Menu("ADDRESS BOOK", items, lambda: app.goto(self)))
 
     def key(self, k):
+        if k == "tab" and self.picks:
+            self._pick()
+            return
         if k == "enter":
             if self.validator:
                 ok, val, msg = self.validator(self.text)
@@ -513,13 +529,12 @@ class LookPicker(Screen):
     OPTIONS = [
         ("off", "OPAQUE", ["solid near-black", "best contrast", "classic look"]),
         ("frost", "FROSTED ICE", ["milky blurred glass", "desktop is a soft glow", "text stays crisp"]),
-        ("clear", "CLEAR ICE", ["thin blurred glass", "desktop shows through", "most see-through"]),
     ]
 
     def __init__(self, then):
         self.then = then
-        cur = self.app.cfg.get("glass", "frost")
-        self.sel = next((i for i, o in enumerate(self.OPTIONS) if o[0] == cur), 1)
+        cur = self.app.cfg.get("glass", "off")
+        self.sel = next((i for i, o in enumerate(self.OPTIONS) if o[0] == cur), 0)
         self.hint = "[←→] try a look   [Enter] keep it"
         self._apply()
 
@@ -540,10 +555,10 @@ class LookPicker(Screen):
             on = i == self.sel
             cv.box(y, x, 9, cw, "", RED if on else DIM)
             cv.center(y + 1, name, WHITE if on else GREY, x, cw)
-            shade = {"off": (13, 11, 15), "frost": (58, 56, 66), "clear": (28, 26, 32)}[key]
+            shade = {"off": (13, 11, 15), "frost": (58, 56, 66)}[key]
             for r in (2, 3):                             # little swatch of the surface
                 cv.fill(y + r, x + 3, x + cw - 3, shade)
-            cv.center(y + 3, "▐████████▌" if key == "off" else "░░▒▒▓▓▒▒░░" if key == "frost" else "·  ·  ·  ·", (200, 200, 210), x, cw)
+            cv.center(y + 3, "▐████████▌" if key == "off" else "░░▒▒▓▓▒▒░░", (200, 200, 210), x, cw)
             for j, ln in enumerate(lines):
                 cv.center(y + 5 + j, ln, GREY if not on else WHITE, x, cw)
             if on:
@@ -600,6 +615,8 @@ class Dashboard(Screen):
             cv.put(y + 1, x0, "testnet coins have no value - shown at mainnet prices", look.DIM)
         if not app.integrity_ok:
             cv.put(y + 1, x0, "wallet data needs review - auto-forward is paused  ([G] settings)", YELLOW)
+        elif app.update:
+            cv.put(y + 1, x0, f"⇢ update {app.update['version']} available  -  Settings › Updates", CYAN)
 
         # ---- assets
         y += 3
@@ -709,6 +726,10 @@ class Activity(Screen):
 
 
 # ---------------------------------------------------------------- receive
+def contact_picks(app, chain):
+    return [(c["name"], c["address"]) for c in app.store.contacts_for(chain)]
+
+
 def forward_validator(app, chain):
     """Enter = default (None), 'none' = off (""), else a validated address that is not our own."""
     def val(t):
@@ -765,6 +786,7 @@ class ReceivePick(Menu):
         app.goto(Prompt("RECEIVE " + asset, "Forward target for this address:",
                         lambda v: self.create(asset, label, v), lambda: app.goto(ReceivePick()),
                         validator=forward_validator(app, derive.chain_of(asset)),
+                        picks=contact_picks(app, derive.chain_of(asset)),
                         info=[f"Enter = use default ({short(default, 12) if default else 'none set'}),",
                               "'none' = keep funds on this address, or paste another address."]))
 
@@ -837,7 +859,9 @@ class AddressDetail(Screen):
         self.rec, self.back = rec, back
         self.note = ""
         self.show_qr = True
-        self.hint = "[C] copy  [Q] QR on/off  [F] forward target  [N] label  [S] send  [E] explorer  [Esc] back"
+        self.request = None                # (uri, amount_units, note) while a payment request is shown
+        self.hint = ("[P] request amount  [C] copy  [Q] QR  [F] forward  [N] label  [S] send  [E] explorer  "
+                     "[Esc] back")
 
     def draw(self, cv, r0, h):
         a, app = self.rec, self.app
@@ -851,8 +875,13 @@ class AddressDetail(Screen):
             if getattr(cv, "pixel", False) and app.win is not None:
                 q_cols = int(q_rows * app.win.cell_h / app.win.cell_w + 0.999)
                 qx = cv.w - q_cols - 5
-                cv.overlays.append(qr_overlay(a.address, r0 + 2, qx, q_rows, q_cols))
-                cv.center(r0 + 3 + q_rows, "scan to pay", look.DIM, qx, q_cols)
+                cv.overlays.append(qr_overlay(self.request[0] if self.request else a.address, r0 + 2, qx,
+                                              q_rows, q_cols))
+                cv.center(r0 + 3 + q_rows, "scan to pay" if not self.request else "payment request", look.DIM, qx,
+                          q_cols)
+                if self.request and self.request[1]:
+                    cv.center(r0 + 4 + q_rows, f"{balances.fmt_amount(a.asset, self.request[1])} {a.asset}",
+                              YELLOW, qx, q_cols)
             else:
                 qr = qr_rows(a.address)
                 qx = cv.w - len(qr[0]) - 4
@@ -884,6 +913,20 @@ class AddressDetail(Screen):
             y += 1
         elif a.asset == "USDC-ETH":
             cv.put(y, 4, "only USDC on Ethereum - other tokens sent here are not shown", look.DIM)
+            y += 1
+        if self.request:
+            uri, amt, note = self.request
+            y += 1
+            cv.put(y, 4, "REQUEST", RED)
+            cv.put(y, 12, (f"{balances.fmt_amount(a.asset, amt)} {a.asset}" if amt else "any amount")
+                   + (f"  ·  {note}" if note else ""), WHITE)
+            y += 1
+            cv.put(y, 12, uri[: tw - 8], look.DIM)
+            if note and not payreq.note_in_qr(a.asset):
+                y += 1
+                cv.put(y, 12, "(Ethereum payment links carry no note - tell the payer separately)", look.DIM)
+            y += 1
+            cv.put(y, 12, "[U] copy payment link   [P] change   [Esc] back to the plain address", GREY)
             y += 1
         bal, stale = app.cached_balance(a)
         y += 1
@@ -918,6 +961,33 @@ class AddressDetail(Screen):
         if self.note:
             cv.put(r0 + h - 2, 4, self.note[: cv.w - 8], CYAN)
 
+    def _ask_request(self):
+        app, a = self.app, self.rec
+
+        def val_amount(t):
+            t = t.strip().replace(",", ".")
+            if not t:
+                return True, None, ""
+            try:
+                v = to_units(a.asset, t)
+            except ValueError as e:
+                return False, t, str(e)
+            return (v > 0), v, "amount must be positive"
+
+        def got_amount(amount):
+            def got_note(note):
+                note = note.strip()[:80]
+                self.request = (payreq.uri(a.asset, app.network, a.address, amount, note), amount, note)
+                if note and not a.label:
+                    app.store.update_address(a, label=note)        # helps match the payment later
+                self.show_qr = True
+                app.goto(self)
+            app.goto(Prompt("PAYMENT REQUEST", "Note for the payer (optional, e.g. invoice 42):", got_note,
+                            lambda: app.goto(self), info=["The note goes into the QR code (not for Ethereum)."]))
+        app.goto(Prompt("PAYMENT REQUEST", f"Amount in {a.asset} (empty = any amount):", got_amount,
+                        lambda: app.goto(self), validator=val_amount,
+                        info=["The QR then carries address + amount + note, so the payer's wallet fills it in."]))
+
     def _fwd_text(self):
         a, s = self.rec, self.app.store
         if a.forward_to == "":
@@ -937,6 +1007,14 @@ class AddressDetail(Screen):
             self.note = "copied to clipboard" if app.copy(a.address) else "clipboard unavailable"
         elif k == "q":
             self.show_qr = not self.show_qr
+        elif k == "p":
+            self._ask_request()
+        elif k == "u" and self.request:
+            self.note = "payment link copied" if app.copy(self.request[0]) else "clipboard unavailable"
+        elif k == "esc" and self.request:
+            self.request = None
+            self.note = ""
+            return
         elif k == "e":
             base = EXPLORERS[app.network][a.chain]
             url = base.split("/tx/")[0] + "/address/" + a.address
@@ -953,7 +1031,7 @@ class AddressDetail(Screen):
                 app.store.update_address(a, forward_to=v)
                 app.goto(self)
             app.goto(Prompt("FORWARD TARGET", "Forward this address to:", ok, lambda: app.goto(self),
-                            validator=forward_validator(app, a.chain),
+                            validator=forward_validator(app, a.chain), picks=contact_picks(app, a.chain),
                             info=["Enter = use the default from settings, 'none' = no forwarding."]))
         elif k == "s":
             from .ui_send import SendFlow
@@ -980,14 +1058,22 @@ class Settings(Menu):
             ("Fee cap", self.set_feecap, f"{s['fee_cap_pct']:g} % of amount", lambda d: self.step_feecap(d)),
             ("Auto-lock", self.set_autolock, f"{s['auto_lock_min']} min idle", lambda d: self.step_autolock(d)),
             ("Glass look", self.cycle_glass, self._glass_label(), lambda d: self.cycle_glass(d)),
+            ("Dashboard panel", self.cycle_panel, "3D molecule (C14H19NO2)" if app.cfg.get("panel") == "molecule"
+             else "3D capsule", lambda d: self.cycle_panel()),
+            ("Rattle sound", self.toggle_rattle, "ON - pills rattle when money arrives" if app.cfg.get("rattle")
+             else "OFF", lambda d: self.toggle_rattle()),
+            ("Notifications", self.toggle_notify, "ON - money in, forwards done" if app.cfg.get("notify", True)
+             else "OFF", lambda d: self.toggle_notify()),
             ("Proxy (Tor)", self.set_proxy, s["proxy"] or "off"),
             ("Network", self.switch_net, "TESTNET" if app.network == "test" else "MAINNET  (real money)"),
+            ("Address book", lambda: app.goto(AddressBook()), f"{len(app.store.contacts)} saved"),
             ("Gas tanks (SOL / ETH)", self.gas_tank, "pay network fees for USDC forwards"),
             ("Testnet checklist", lambda: app.goto(Checklist()), self._check_label()),
             ("Rescan used addresses", lambda: app.goto(RestoreScan()), "find addresses this seed used before"),
             ("Review wallet data", lambda: app.goto(IntegrityReview(sorted(app.foreign_recs(), key=lambda r: r.index),
                                                                     app.store.seal is None)),
              "seal OK" if app.integrity_ok else "NEEDS REVIEW"),
+            ("Updates", lambda: app.goto(UpdateScreen()), self._update_label()),
             ("Change password", self.change_pw, ""),
             ("Show recovery words", self.show_seed, ""),
         ]
@@ -1020,7 +1106,8 @@ class Settings(Menu):
             app.store.set_policy("default_forward", {**app.store.settings["default_forward"], asset: v})
             self._back()
         app.goto(Prompt(f"DEFAULT FORWARD {asset}", f"Your personal {asset} address (empty/none = unset):", ok,
-                        self._back, validator=val, initial=app.store.settings["default_forward"].get(asset) or ""))
+                        self._back, validator=val, initial=app.store.settings["default_forward"].get(asset) or "",
+                        picks=contact_picks(app, chain)))
 
     def _check_label(self):
         from . import checklist
@@ -1051,7 +1138,7 @@ class Settings(Menu):
             "",
             "Tanks are never forwarded and are skipped by 'send from all addresses'."], Settings, CYAN))
 
-    GLASS_NAMES = {"off": "off (solid)", "frost": "frosted ice", "clear": "clear ice (more see-through)"}
+    GLASS_NAMES = {"off": "opaque", "frost": "frosted ice"}
 
     def _glass_label(self):
         app = self.app
@@ -1060,6 +1147,39 @@ class Settings(Menu):
         if lvl != "off" and app.win is not None and not app.win.headless and not app.win.glass_native:
             txt += "  (no blur on this system: translucent only)"
         return txt
+
+    def _update_label(self):
+        from . import __version__
+        app = self.app
+        if app.update:
+            return f"{__version__} → {app.update['version']} available"
+        return f"{__version__}  ·  " + ("up to date" if app.update_status.startswith("checked") else
+                                       (app.update_status or "not checked yet"))
+
+    def cycle_panel(self):
+        app = self.app
+        app.cfg["panel"] = "molecule" if app.cfg.get("panel", "capsule") == "capsule" else "capsule"
+        app.capsule.mode = app.cfg["panel"]
+        save_config(app.cfg)
+        self._stay()
+
+    def toggle_rattle(self):
+        app = self.app
+        app.cfg["rattle"] = not app.cfg.get("rattle", False)
+        save_config(app.cfg)
+        if app.cfg["rattle"]:
+            sound.rattle(app, force=True)                 # preview
+        self._stay()
+
+    def toggle_notify(self):
+        app = self.app
+        app.cfg["notify"] = not app.cfg.get("notify", True)
+        save_config(app.cfg)
+        if app.notifier:
+            app.notifier.enabled = app.cfg["notify"]
+            if app.cfg["notify"]:
+                app.notifier.show("Methyl Wallet", "Notifications are on", getattr(app.win, "win", None))
+        self._stay()
 
     def _stay(self):
         """Rebuild the menu (new values) but keep the cursor where it is."""
@@ -1070,9 +1190,8 @@ class Settings(Menu):
 
     def cycle_glass(self, d=1):
         app = self.app
-        order = ["off", "frost", "clear"]
         cur = app.cfg.get("glass", "off")
-        lvl = order[(order.index(cur) + d) % 3] if cur in order else "frost"
+        lvl = "frost" if cur == "off" else "off"                  # opaque <-> frosted (clear ice is gone)
         app.cfg["glass"] = lvl
         save_config(app.cfg)
         if app.win is not None:
@@ -1190,6 +1309,180 @@ class Settings(Menu):
                         info=["Make sure nobody can see your screen."]))
 
 
+CHAIN_LABEL = {"BTC": "Bitcoin", "LTC": "Litecoin", "ETH": "Ethereum + USDC-ETH", "SOL": "Solana + USDC-SOL"}
+
+
+def add_contact_flow(app, back, chain=None, address=None):
+    """chain -> address -> name. Address is validated for the chain (and must not be our own)."""
+    def got_name(addr, chain):
+        def ok(name):
+            try:
+                app.store.add_contact(name, chain, addr)
+            except (ValueError, PermissionError) as e:
+                app.goto(Message("ADDRESS BOOK", [str(e)], back, YELLOW))
+                return
+            app.goto(Message("ADDRESS BOOK", [f"saved: {name}", addr], back, GREEN))
+        app.goto(Prompt("ADDRESS BOOK", "Name for this address:", ok, back,
+                        validator=lambda t: (bool(t.strip()), t.strip(), "enter a name"), info=[addr]))
+
+    def got_chain(chain):
+        if address:
+            return got_name(address, chain)
+        base = forward_validator(app, chain)
+
+        def val(t):
+            if t.strip().lower() in ("", "none"):
+                return False, t, "paste an address"
+            return base(t)
+        app.goto(Prompt(f"ADDRESS BOOK - {CHAIN_LABEL[chain]}", "Address:", lambda a: got_name(a, chain), back,
+                        validator=val))
+    if chain:
+        return got_chain(chain)
+    app.goto(Menu("NEW CONTACT - which chain?", [(CHAIN_LABEL[c], lambda c=c: got_chain(c)) for c in CHAIN_LABEL],
+                  back, info=["USDC uses the same address as its chain (ETH / SOL)."]))
+
+
+class AddressBook(Screen):
+    """Saved, named destinations. Covered by the integrity seal."""
+
+    def __init__(self):
+        self.sel = 0
+        self.note = ""
+        self.confirm = None
+        self.hint = "[↑↓] select  [N] new  [C] copy  [D] delete  [Esc] back"
+
+    def rows(self):
+        return sorted(self.app.store.contacts, key=lambda c: (c["chain"], c["name"].lower()))
+
+    def draw(self, cv, r0, h):
+        rows = self.rows()
+        w = min(cv.w - 4, 110)
+        c0 = (cv.w - w) // 2
+        cv.box(r0, c0, h, w, f"ADDRESS BOOK  ·  {len(rows)} saved", DIM, RED)
+        if not rows:
+            cv.put(r0 + 2, c0 + 3, "Nothing saved yet. [N] adds an address; when sending or setting a forward", GREY)
+            cv.put(r0 + 3, c0 + 3, "target, [Tab] picks from here.", GREY)
+        self.sel = min(self.sel, max(0, len(rows) - 1))
+        for i, c in enumerate(rows[: h - 5]):
+            y = r0 + 2 + i
+            on = i == self.sel
+            cv.put(y, c0 + 2, "▶" if on else " ", RED)
+            cv.put(y, c0 + 4, f"{c['chain']:<4}", ASSET_INFO[c["chain"]][1])
+            cv.put(y, c0 + 10, c["name"][:24], WHITE if on else GREY)
+            cv.put(y, c0 + 36, c["address"][: w - 40], YELLOW if on else look.DIM)
+        if self.confirm:
+            cv.put(r0 + h - 2, c0 + 3, f"delete '{self.confirm['name']}'?  [Y] yes  [any key] no", YELLOW)
+        elif self.note:
+            cv.put(r0 + h - 2, c0 + 3, self.note, CYAN)
+
+    def key(self, k):
+        app = self.app
+        rows = self.rows()
+        k = k.lower() if isinstance(k, str) and len(k) == 1 else k
+        if self.confirm:
+            if k == "y":
+                app.store.remove_contact(self.confirm["chain"], self.confirm["address"])
+                self.note = f"deleted {self.confirm['name']}"
+            self.confirm = None
+            return
+        if k == "up" and rows:
+            self.sel = (self.sel - 1) % len(rows)
+        elif k == "down" and rows:
+            self.sel = (self.sel + 1) % len(rows)
+        elif k == "n":
+            add_contact_flow(app, lambda: app.goto(AddressBook()))
+        elif k == "c" and rows:
+            self.note = "copied" if app.copy(rows[self.sel]["address"]) else "clipboard unavailable"
+        elif k == "d" and rows:
+            self.confirm = rows[self.sel]
+        elif k == "esc":
+            app.goto(Settings())
+
+
+class UpdateScreen(Screen):
+    """Newest release: notes, then install in place (installed build) or open the download page."""
+
+    def __init__(self):
+        self.busy = False
+        self.msg = ""
+        self.hint = "[I] install   [O] open download page   [C] check now   [A] auto-check on/off   [Esc] back"
+
+    def draw(self, cv, r0, h):
+        from . import __version__, updater
+        app = self.app
+        w = min(cv.w - 4, 104)
+        c0 = (cv.w - w) // 2
+        cv.box(r0, c0, h, w, "UPDATES", DIM, RED)
+        cv.put(r0 + 2, c0 + 3, f"this version   {__version__}", WHITE)
+        cv.put(r0 + 3, c0 + 3, "auto-check     " + ("on (every 6 h)" if app.cfg.get("update_check", True) else "off"),
+               GREY)
+        cv.put(r0 + 4, c0 + 3, "status         " + (app.update_status or "not checked yet"), GREY)
+        y = r0 + 6
+        u = app.update
+        if not u:
+            cv.put(y, c0 + 3, "You have the newest version.", GREEN)
+        else:
+            cv.put(y, c0 + 3, f"Methyl Wallet {u['version']} is available", CYAN)
+            y += 2
+            for ln in [ln for ln in u["notes"].splitlines() if ln.strip()][: max(0, h - 16)]:
+                cv.put(y, c0 + 5, ln.replace("**", "")[: w - 8], GREY)
+                y += 1
+            y += 1
+            mode = updater.install_mode()
+            if mode == "installer":
+                cv.put(y, c0 + 3, "[I] downloads the installer, checks its SHA-256, installs and reopens the wallet.",
+                       WHITE)
+                cv.put(y + 1, c0 + 3, "    Your wallet data is not touched. Windows asks for permission (UAC).", look.DIM)
+            else:
+                cv.put(y, c0 + 3, "This is the " + ("portable" if mode == "portable" else "source") +
+                       " version - [O] opens the download page.", WHITE)
+        if self.msg:
+            cv.put(r0 + h - 2, c0 + 3, self.msg[: w - 6], YELLOW if "fail" in self.msg or "mismatch" in self.msg
+                   else CYAN)
+
+    def key(self, k):
+        from . import updater
+        app = self.app
+        k = k.lower() if isinstance(k, str) and len(k) == 1 else k
+        if self.busy:
+            return
+        if k == "c":
+            self.msg = "checking…"
+
+            def work():
+                self.msg = "" if app.check_update_now() or app.update_status.startswith("checked") else app.update_status
+            threading.Thread(target=work, daemon=True).start()
+        elif k == "a":
+            app.cfg["update_check"] = not app.cfg.get("update_check", True)
+            save_config(app.cfg)
+        elif k == "o":
+            import webbrowser
+            webbrowser.open(app.update["url"] if app.update else updater.PAGE)
+            self.msg = "opened the release page in your browser"
+        elif k == "i" and app.update:
+            if updater.install_mode() != "installer":
+                self.msg = "only the installed version updates itself - [O] opens the download page"
+                return
+            self.busy = True
+            info, http = app.update, app.http
+
+            def work():
+                try:
+                    path = updater.download(http, info, progress=lambda g, t: setattr(
+                        self, "msg", f"downloading… {g * 100 // t if t else 0}%"))
+                    self.msg = "verified - installing, the wallet reopens by itself"
+                    app.lock(silent=True)
+                    updater.launch_installer(path)
+                    time.sleep(1.0)
+                    app.quit()
+                except Exception as e:
+                    self.msg = f"update failed: {e}"
+                    self.busy = False
+            threading.Thread(target=work, daemon=True).start()
+        elif k == "esc":
+            app.goto(Settings())
+
+
 class Checklist(Screen):
     """What still has to be proven on testnet before real money (unlocks mainnet when complete)."""
 
@@ -1239,6 +1532,8 @@ class Checklist(Screen):
 class App:
     def __init__(self):
         self.cfg = load_config()
+        if self.cfg.get("glass") == "clear":                  # 0.4 "clear ice" no longer exists
+            self.cfg["glass"] = "frost"
         self.network = self.cfg.get("network", "test")
         if self.network == "main" and not (MAINNET_ENABLED or self.cfg.get("mainnet_unlocked")):
             self.network = "test"
@@ -1255,11 +1550,17 @@ class App:
         self.foreign = set()
         self.engines = {}             # BTC / LTC chain engines (phase 2)
         self.events = []              # new incoming payments waiting to be shown
+        self.notify_q = []            # ("in", TxRec) / ("fwd", PlanRec) for desktop notifications
+        self._notified_fwd = set()
+        self.notifier = None
+        self.update = None            # newer release info from updater.check(), or None
+        self.update_status = ""
         self._wake = threading.Event()
         self.store = None
         self._open_network()                  # raises StoreLocked if another instance runs
         self.capsule = look.CapsuleView()
         self.capsule.theme = self.cfg.get("capsule", "classic")
+        self.capsule.mode = self.cfg.get("panel", "capsule")
         self.win = None
         Screen.app = self
 
@@ -1299,6 +1600,7 @@ class App:
         return [a for a in self.store.addresses if a.address in self.foreign]
 
     def unlocked(self, words, restored=False):
+        self._notified_fwd = {p.id for p in self.store.plans if p.kind == "forward" and p.state == "confirmed"}
         self.seed = derive.seed_from_mnemonic(words)
         self.last_input = time.monotonic()
         self.gen += 1
@@ -1379,7 +1681,12 @@ class App:
                         new = eng.sync(gen)
                         if self.gen == gen:
                             self.events.extend(new)
+                            self.notify_q.extend(("in", ev) for ev in new if ev.direction == "in")
                             eng.autoforward(gen)
+                            for pl in list(store.plans):            # forwards that just became final
+                                if pl.kind == "forward" and pl.state == "confirmed" and pl.id not in self._notified_fwd:
+                                    self._notified_fwd.add(pl.id)
+                                    self.notify_q.append(("fwd", pl))
                         ok += 1
                     except Exception as e:
                         eng.error = str(e)[:100]
@@ -1446,13 +1753,53 @@ class App:
         stale = ago is None or ago > STALE_SEC
         return st, (YELLOW if stale and self.store.addresses else DIM)
 
+    def check_update_now(self):
+        from . import updater
+        try:
+            self.update = updater.check(self.http)
+            self.update_status = f"checked {time.strftime('%H:%M')}"
+        except Exception as e:
+            self.update_status = f"check failed: {str(e)[:50]}"
+        return self.update
+
+    def _update_checker(self):
+        from . import updater
+        time.sleep(8)                                         # let the intro + first sync go first
+        while self.running:
+            if self.cfg.get("update_check", True):
+                self.check_update_now()
+            for _ in range(updater.CHECK_EVERY):
+                if not self.running:
+                    return
+                time.sleep(1)
+
+    def flush_notifications(self):
+        while self.notify_q:
+            kind, x = self.notify_q.pop(0)
+            if self.seed is None:
+                continue
+            if kind == "in":
+                rec = self.store.find_address(x.address, x.asset)
+                eur = fiat(x.fiat_eur) if x.fiat_eur is not None else ""
+                title = f"+{balances.fmt_amount(x.asset, x.amount)} {x.asset} received"
+                text = (f"≈ {eur}  ·  " if eur else "") + (rec.label if rec and rec.label else short(x.address, 8)) \
+                    + ("  ·  testnet" if self.network == "test" else "")
+                sound.rattle(self)
+            else:
+                dest = x.outputs[0]["address"]
+                who = self.store.contact_name(dest) or short(dest, 8)
+                title = f"Forwarded {balances.fmt_amount(x.asset, x.outputs[0]['value'])} {x.asset}"
+                text = f"to {who}  ·  confirmed"
+            if self.notifier:
+                self.notifier.show(title, text, getattr(self.win, "win", None))
+
     def redraw(self):
         w, h = self.win.size() if self.win else (150, 44)
         sensitive = getattr(self.screen, "sensitive", False)
         if self.win:
             self.win.set_protected(sensitive)       # BEFORE the secret is drawn
         cv = Canvas(w, h)
-        cv.pixel = self.win is not None             # pixel overlays available (window, not terminal)
+        cv.pixel = self.win is not None             # pixel overlays (QR card, wordmark) - window only
         full = getattr(self.screen, "fullscreen", False)
         if full:
             self.screen.draw(cv, 0, h)
@@ -1473,12 +1820,22 @@ class App:
 
     def run(self, intro=True, window=None):
         from .gui import Window
+        from .notify import Notifier
         self.win = window or Window(glass=self.cfg.get("glass", "off"))
+        hwnd = None
+        if os.name == "nt" and not self.win.headless:
+            try:
+                import pygame
+                hwnd = pygame.display.get_wm_info().get("window")
+            except Exception:
+                hwnd = None
+        self.notifier = Notifier(hwnd, self.cfg.get("notify", True))
         if intro:
             self.goto(look.IntroScreen(self, self._start_screen))
         else:
             self._start_screen()
         threading.Thread(target=self._refresher, daemon=True).start()
+        threading.Thread(target=self._update_checker, daemon=True).start()
         try:
             while self.running and not self.win.closed:
                 if self.events and self.seed is not None and type(self.screen).__name__ in (
@@ -1490,6 +1847,7 @@ class App:
                     if ev.direction == "in":
                         self.win.confetti.palette = look.BLUE_PAIR if self.capsule.theme == "blue" else None
                         self.win.burst()                    # capsule confetti
+                self.flush_notifications()
                 frame_t = time.perf_counter()
                 self.redraw()
                 # 60 fps: wait for input only for what is left of this frame
@@ -1505,6 +1863,8 @@ class App:
                 self.screen.key(k)
         finally:
             self.running = False
+            if self.notifier:
+                self.notifier.close()
             self.store.close()
             self.win.close()
 
