@@ -179,7 +179,6 @@ class Window:
         self.drag = None             # ("move" | "size", mouse_desktop_start, window_pos_or_size_start)
         self.hover = None            # "min" | "close" | None
         self.confetti = Confetti()
-        self.banners = []            # [(title, text, accent rgb, t0)] in-window notifications
         self.glass = "off"
         self.glass_native = False
         self.set_glass(glass)
@@ -283,8 +282,6 @@ class Window:
         self.chrome_visible = chrome
         if chrome:
             self._draw_chrome(s)
-        if self.banners:
-            self._draw_banners(s)
         if self.confetti.active:
             self.confetti.draw(s)
         if self.glass_native:
@@ -484,39 +481,6 @@ class Window:
 
     def screenshot(self, path):
         pygame.image.save(self.surface, path)
-
-    BANNER_SEC = 6.0
-
-    def banner(self, title, text, accent=(120, 220, 150)):
-        self.banners.append((title, text, accent, time.time()))
-        self.banners = self.banners[-3:]
-
-    def _draw_banners(self, s):
-        """Cards sliding in at the top right, fading after a few seconds."""
-        now = time.time()
-        self.banners = [b for b in self.banners if now - b[3] < self.BANNER_SEC]
-        w = s.get_width()
-        f1 = self.display_font(max(14, self.font_px + 1))
-        f2 = self.font
-        y = MARGIN[1] + 2 * self.cell_h + 8
-        for title, text, accent, t0 in self.banners:
-            age = now - t0
-            slide = min(1.0, age / 0.25)
-            fade = 1.0 if age < self.BANNER_SEC - 0.8 else max(0.0, (self.BANNER_SEC - age) / 0.8)
-            t1 = f1.render(title, True, (245, 245, 245))
-            t2 = f2.render(text[:70], True, (175, 172, 184))
-            cw = max(t1.get_width(), t2.get_width()) + 34
-            ch = t1.get_height() + t2.get_height() + 20
-            card = pygame.Surface((cw, ch), pygame.SRCALPHA)
-            pygame.draw.rect(card, (30, 27, 35, 240), card.get_rect(), border_radius=10)
-            pygame.draw.rect(card, (*accent, 255), (0, 0, 5, ch), border_top_left_radius=10,
-                             border_bottom_left_radius=10)
-            card.blit(t1, (18, 8))
-            card.blit(t2, (18, 12 + t1.get_height()))
-            card.set_alpha(int(255 * fade))
-            x = w - cw - 18 + int((1 - slide) * (cw + 30))
-            s.blit(card, (x, y))
-            y += ch + 8
 
     def burst(self):
         w, h = self.surface.get_size()

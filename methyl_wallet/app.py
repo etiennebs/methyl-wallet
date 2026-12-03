@@ -1173,7 +1173,7 @@ class Settings(Menu):
         title, text = "Methyl Wallet", "Test notification - this is how a payment will show up"
         ok = app.notifier.show(title, text, getattr(app.win, "win", None)) if app.notifier else False
         if app.win is not None:
-            app.win.banner(title, text)
+            app.notice(title, text)
         sound.play(app)
         self.note = "sent - did a Windows notification appear?" if ok else "Windows refused the notification - " \
             "check Settings > System > Notifications"
@@ -1898,6 +1898,30 @@ class App:
                     return
                 time.sleep(1)
 
+    NOTICE_SEC = 6.0
+
+    def notice(self, title, text, accent=GREEN):
+        """In-window notice, drawn in the wallet's own style (a small box in the character grid)."""
+        self.notices = (getattr(self, "notices", []) + [(title, text, accent, time.time())])[-2:]
+
+    def _draw_notices(self, cv):
+        now = time.time()
+        self.notices = [n for n in getattr(self, "notices", []) if now - n[3] < self.NOTICE_SEC]
+        y = 3
+        for title, text, accent, t0 in self.notices:
+            age = now - t0
+            k = 1.0 if age < self.NOTICE_SEC - 1.0 else max(0.0, self.NOTICE_SEC - age)   # fade out
+            w = max(len(title), len(text)) + 6
+            x = cv.w - w - 3
+            for r in range(4):                                  # clear what is underneath
+                cv.put(y + r, x, " " * w)
+            cv.box(y, x, 4, w, "", look.mix(look.BG, look.DIM, k))
+            cv.put(y, x + 2, " ▐█", look.mix(look.BG, look.accent(self), k))
+            cv.put(y, x + 5, "█▌ ", look.mix(look.BG, look.WHITE, k))
+            cv.put(y + 1, x + 3, title, look.mix(look.BG, accent, k))
+            cv.put(y + 2, x + 3, text, look.mix(look.BG, GREY, k))
+            y += 5
+
     def flush_notifications(self):
         while self.notify_q:
             kind, x = self.notify_q.pop(0)
@@ -1921,8 +1945,8 @@ class App:
                 text = f"to {who}  ·  confirmed"
             if self.notifier:
                 self.notifier.show(title, text, getattr(self.win, "win", None))
-            if self.win is not None and self.cfg.get("notify", True):
-                self.win.banner(title, text, accent)
+            if self.cfg.get("notify", True):
+                self.notice(title, text, accent)
 
     def redraw(self):
         w, h = self.win.size() if self.win else (150, 44)
@@ -1939,6 +1963,7 @@ class App:
             self.screen.draw(cv, 2, h - 4)
             st, col = self.status_text()
             look.footer(self, cv, getattr(self.screen, "hint", ""), st, col)
+            self._draw_notices(cv)
         if self.win:
             self.win.draw(cv, cv.bgs, chrome=not full)
         return cv

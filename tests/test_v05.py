@@ -153,7 +153,9 @@ def test_notifications_for_payment_and_forward(app):
     assert t == "+0.00150000 BTC incoming" and x.startswith("not final yet") and "€97.50" in x   # pending: tell now
     assert app.notifier.sent[1] == ("Forwarded 1.000000 SOL", "to Phantom  ·  confirmed")
     assert app.notifier.sent[2][0] == "+0.010000 ETH received"
-    assert len(app.win.banners) == 3                  # in-window banners as well
+    assert len(app.notices) == 2                      # in-window notices (newest two)
+    cv = app.redraw()
+    assert "+0.010000 ETH received" in "\n".join("".join(r) for r in cv.ch)
 
 
 def test_notifier_disabled_and_offline_safe():
@@ -312,7 +314,7 @@ def test_payment_sound_modes(app):
     assert app.cfg["sound"] == "off" and sound.play(app) is False
     app.screen.sel = [i[0] for i in app.screen.items].index("Notifications")
     app.screen.key("enter")                           # Enter = test notification
-    assert app.win.banners and "notification" in app.screen.note.lower()
+    assert app.notices and "notification" in app.screen.note.lower()
 
 
 def test_jerrycan_renders_and_fill_level_changes_colour():
