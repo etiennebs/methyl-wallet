@@ -198,6 +198,7 @@ def setup(asset="ETH", autoforward=True, tank=False):
     eng.head = eng.final = None
     eng.last_ok, eng.identity_ok, eng.error = 0, True, ""
     eng.balances, eng.final_bal, eng.eth_on = {}, {}, {}
+    eng.direct_caught_up = False
     i = app.store.reserve_index("ETH")
     k = derive(SEED, "ETH", i, True)
     rec = AddressRec(asset=asset, chain="ETH", index=i, address=k.address, path=k.path, created=0)
@@ -494,3 +495,15 @@ def test_gas_tank_screen_renders_and_copies():
     g.key("right")
     g.key("c")
     assert app.copied == t.address
+
+
+def test_no_double_count_while_block_scan_catches_up():
+    app, n, eng, rec = setup(autoforward=False)
+    n.mine(100)                                            # wallet was closed: 100 blocks to catch up (40 / sync)
+    th = n.pay_eth(rec.address, ETH)                       # paid in the newest block, not scanned yet
+    first = eng.sync(app.gen)
+    assert first == [] and not eng.direct_caught_up        # balance went up, but no guessed event yet
+    eng.sync(app.gen)
+    got = eng.sync(app.gen)
+    ins = [t for t in app.store.txs if t.address == rec.address and t.direction == "in"]
+    assert [t.txid for t in ins] == [th] and [t.txid for t in got] == [th]

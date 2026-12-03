@@ -313,3 +313,17 @@ def test_payment_sound_modes(app):
     app.screen.sel = [i[0] for i in app.screen.items].index("Notifications")
     app.screen.key("enter")                           # Enter = test notification
     assert app.win.banners and "notification" in app.screen.note.lower()
+
+
+def test_jerrycan_renders_and_fill_level_changes_colour():
+    from methyl_wallet.jerrycan import JerryCan
+    j = JerryCan()
+    purple = (153, 69, 255)
+
+    def coloured(g):
+        return sum(1 for row in g for c in row if c and c[1][2] > c[1][1] + 60)   # purple-ish cells
+    full, empty = j.render(30, 16, 0.4, 1.0, purple), j.render(30, 16, 0.4, 0.0, purple)
+    assert sum(1 for row in full for c in row if c) > 150          # a solid can, not a few dots
+    assert coloured(full) > 3 * max(1, coloured(empty))
+    a, b = j.render(30, 16, 0.0, 0.5, purple), j.render(30, 16, 1.5, 0.5, purple)
+    assert a != b                                                  # it rotates

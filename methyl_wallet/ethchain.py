@@ -161,6 +161,7 @@ class EthEngine:
         self.balances = {}                    # (asset, addr) -> latest units
         self.final_bal = {}                   # (asset, addr) -> units at the finalized block
         self.eth_on = {}                      # addr -> ETH (latest) on any of our addresses (USDC gas)
+        self.direct_caught_up = False         # block scan reached the head (balance-change events allowed)
 
     @property
     def store(self):
@@ -238,7 +239,9 @@ class EthEngine:
             if prev is None and rec.status == "fresh" and not any(t.address == rec.address for t in self.store.txs):
                 prev = 0                                     # never used: anything there now is new
             if rec.asset == "ETH" and prev is not None and bal > prev and rec.address not in seen_in \
-                    and rec.index != TANK_INDEX:
+                    and rec.index != TANK_INDEX and self.direct_caught_up:
+                # only when the block scan has reached the head: otherwise a direct payment in a block
+                # not scanned yet would be counted twice (once here, once when its block is scanned)
                 ev = self._balance_event(rec, bal - prev)    # ETH sent by a contract (faucet, exchange...)
                 with self.store.lock:
                     if self.app.gen != gen:
@@ -375,6 +378,7 @@ class EthEngine:
                                            f"not listed; the balance is always exact)"), rec))
             last = n
         self._set_cursor("blocks", last)
+        self.direct_caught_up = last >= self.head
         return out
 
     def _balance_event(self, rec, delta):

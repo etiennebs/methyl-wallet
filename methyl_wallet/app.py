@@ -661,20 +661,13 @@ class Dashboard(Screen):
             cv.put(y + 1, x0, "Press R for a fresh, never-used address.", look.DIM)
         for t in txs[:max(0, room)]:
             inbound = t.direction == "in"
-            name, col = ASSET_INFO[t.asset]
             cv.put(y, x0, "↓" if inbound else "↑", GREEN if inbound else look.RED)
             cv.put(y, x0 + 2, time.strftime("%d %b %H:%M", time.localtime(t.time)) if t.time else "", look.DIM)
-            # coin badge: tinted chip in the coin's colour, so BTC / ETH / USDC rows tell apart at a glance
-            tag = {"USDC-ETH": "USDC·ETH", "USDC-SOL": "USDC·SOL"}.get(t.asset, t.asset)
-            cv.fill(y, x0 + 15, x0 + 25, look.mix((13, 11, 15), col, 0.28))
-            cv.put(y, x0 + 16, "●", col)
-            cv.put(y, x0 + 17, f" {tag}", look.mix(col, (255, 255, 255), 0.35))
-            amt = f"{('+' if inbound else '-')}{balances.fmt_amount(t.asset, t.amount)}"
-            cv.put(y, x0 + 26, f"{amt:>16}", GREEN if inbound else WHITE)
-            cv.put(y, x0 + 44, t.status if t.status != "pending" else "pending…",
-                   GREEN if t.status == "confirmed" else YELLOW)
-            if lw > 72:
-                cv.put(y, x0 + 56, name[: max(0, lw - 58)], look.DIM)
+            cv.put(y, x0 + 16, f"{('+' if inbound else '-')}{balances.fmt_amount(t.asset, t.amount)} {t.asset}",
+                   WHITE)
+            cv.put(y, x0 + 40, t.status, GREEN if t.status == "confirmed" else YELLOW)
+            if lw > 70:
+                cv.put(y, x0 + 52, short(t.txid, 8), look.DIM)
             y += 1
 
         # ---- capsule column
@@ -1421,7 +1414,7 @@ class GasTanks(Screen):
         ("ETH", 10_000_000_000_000_000, "≤ 0.002 ETH per top-up, 0.01 ETH / day",
          ["sends the exact gas budget to", "a USDC-ETH address, then it moves"]),
     ]
-    IW, IH = 16, 8                                     # tank interior (columns, rows)
+    IW, IH = 26, 12                                    # can area (columns, rows) above the gauge
 
     def __init__(self):
         self.sel = 0
@@ -1443,40 +1436,34 @@ class GasTanks(Screen):
         return sum(p.outputs[0]["value"] + p.fee for p in self.app.store.plans if p.kind == "topup"
                    and p.chain == "ETH" and p.created > day and p.state != "failed")
 
-    def draw_tank(self, cv, y, x, chain, fill, on):
-        col = ASSET_INFO[chain][1]
-        edge = col if on else DIM
-        iw, ih = self.IW, self.IH
-        cap = (iw - 4) // 2
-        cv.put(y, x + 1 + cap, "╭──╮", edge)                            # filler cap
-        cv.put(y + 1, x, "╭" + "─" * cap + "┴──┴" + "─" * (iw - cap - 4) + "╮", edge)
-        levels = int(round(fill * ih * 2))                               # half-row precision
-        for r in range(ih):
-            yy = y + 2 + r
-            below = (ih - 1 - r) * 2                                     # half-rows below this row
-            cv.put(yy, x, "│", edge)
-            cv.put(yy, x + iw + 1, "│", edge)
-            if levels >= below + 2:
-                cv.put(yy, x + 1, "█" * iw, col)
-            elif levels == below + 1:                                    # fuel surface, gently moving
-                cv.put(yy, x + 1, "▄" * iw, col)
-            else:
-                cv.put(yy, x + 1, " " * iw)
-        cv.put(y + 2 + ih, x, "╰" + "─" * iw + "╯", edge)
-        cv.put(y + 3 + ih, x + 2, "▀▀", edge)                            # little feet
-        cv.put(y + 3 + ih, x + iw - 2, "▀▀", edge)
-        for i, tick in enumerate((1.0, 0.5, 0.0)):                       # gauge marks on the right
-            cv.put(y + 2 + int((1 - tick) * (ih - 1)), x + iw + 2, f"─ {int(tick * 100)}%", look.DIM)
+    _can = None
+
+    def can_grid(self, w, h, chain, fill, on):
+        """The rotating 3D jerrycan, cached per frame size (rendering costs a few ms)."""
+        from .jerrycan import JerryCan
+        if GasTanks._can is None:
+            GasTanks._can = JerryCan()
+        t = time.time()
+        key = (w, h, chain, round(fill, 3), on)
+        cache = self.__dict__.setdefault("_frames", {})
+        hit = cache.get(key)
+        if hit and t - hit[0] < 1 / 30:                       # at most 30 renders a second per can
+            return hit[1]
+        speed = 0.9 if on else 0.35                           # the selected can turns faster
+        angle = t * speed + (0.0 if chain == "SOL" else 1.9)
+        g = GasTanks._can.render(w, h, angle, fill, ASSET_INFO[chain][1], aspect=getattr(self.app, "aspect", 2.0))
+        cache[key] = (t, g)
+        return g
 
     def draw(self, cv, r0, h):
         app = self.app
         cv.box(r0, 1, h, cv.w - 2, "GAS TANKS", DIM, look.accent(app))
         cv.put(r0 + 1, 4, "USDC receive addresses hold no SOL / ETH for fees - these tanks pay instead, so "
                           "auto-forwarding USDC just works.", GREY)
-        tank_w = self.IW + 10
+        tank_w = self.IW + 8
         x0 = 6
         y = r0 + 3
-        qr_room = cv.w - (x0 + 2 * (tank_w + 6)) > 34 and self.show_qr and getattr(cv, "pixel", False)
+        qr_room = cv.w - (x0 + 2 * (tank_w + 6)) > 26 and self.show_qr and getattr(cv, "pixel", False)
         for i, (chain, rec_amt, budget, what) in enumerate(self.TANKS):
             t = self._tank(chain)
             on = i == self.sel
@@ -1485,7 +1472,11 @@ class GasTanks(Screen):
             fill = 0.0 if not bal else min(1.0, bal / rec_amt)
             cv.put(y, x, f"{'▶ ' if on else '  '}{chain} TANK", WHITE if on else GREY)
             cv.put(y, x + 12, f"{int(round(fill * 100))}%", ASSET_INFO[chain][1] if bal else YELLOW)
-            self.draw_tank(cv, y + 1, x + 2, chain, fill, on)
+            cv.grid(y + 1, x, self.can_grid(tank_w, self.IH + 4, chain, fill, on))
+            bar = tank_w - 2                                  # fuel gauge under the can
+            k = int(round(bar * fill))
+            cv.put(y + self.IH + 5, x + 1, "━" * k, ASSET_INFO[chain][1])
+            cv.put(y + self.IH + 5, x + 1 + k, "━" * (bar - k), look.FAINT)
             yy = y + self.IH + 6
             btxt = "checking…" if bal is None else f"{balances.fmt_amount(chain, bal)} {chain}" + (" ?" if stale else "")
             cv.put(yy, x, btxt, WHITE if bal else YELLOW)
@@ -1508,7 +1499,7 @@ class GasTanks(Screen):
                 cv.put(y2 + 1, xx, g, WHITE if gi % 2 == 0 else YELLOW)
                 xx += 5
         if qr_room and t:
-            q_rows = 11
+            q_rows = 10
             q_cols = int(q_rows * app.win.cell_h / app.win.cell_w + 0.999)
             qx = cv.w - q_cols - 5
             cv.overlays.append(qr_overlay(t.address, y + 1, qx, q_rows, q_cols))
